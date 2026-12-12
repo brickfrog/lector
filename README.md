@@ -2,7 +2,9 @@
 
 Turn a book into a chaptered audiobook (`.m4b`) and a word-highlighted read-along
 subtitle track (`.ass`). Narration runs locally using Kokoro and ONNX Runtime.
-Play both in mpv, or open the M4B in an audiobook player.
+The default is **Bella (`af_bella`) at 1.25×** with US English pronunciation
+from Misaki. Read along in your browser with `lector listen`, play both files in
+mpv, or open the M4B in an audiobook player.
 
 ## Install
 
@@ -10,10 +12,10 @@ Requirements:
 
 - Rust **1.92 or newer** and a native C/C++ build toolchain. Linux is the tested platform.
 - `espeak-ng` and `ffmpeg` on PATH for narration and encoding.
-- Poppler (`pdftotext`, `pdfinfo`, `pdftoppm`) for PDF input and covers.
+- Poppler (`pdftotext`, `pdftohtml`, `pdfinfo`, `pdftoppm`) for PDFs, bookmarks and covers.
 - Optional: Calibre's `ebook-convert` for MOBI, AZW/AZW3, FB2/FBZ, LIT, PDB, HTMLZ.
-- Python 3 for asset downloads; [uv](https://docs.astral.sh/uv/) for the one-time
-  model export. Export dependencies are locked separately from the Rust app.
+- Python 3 for asset downloads. The local export also uses [uv](https://docs.astral.sh/uv/).
+  Export dependencies are locked separately from the Rust app.
 
 On Debian/Ubuntu, install external tools with:
 
@@ -37,6 +39,25 @@ and validates the ONNX graph. Exporting requires several GB of available memory
 and downloads a CPU PyTorch environment. The exported model is roughly 326 MB.
 Python is **not** needed for subsequent narration.
 
+### Optional prebuilt model
+
+To skip PyTorch and the export, download the pinned timestamped FP32 Kokoro
+graph and the same tokenizer and voices. Use a separate directory to leave an
+existing export intact. The downloader refuses to replace a different graph.
+
+```sh
+python3 scripts/vendor.py --prebuilt --out target/prebuilt
+cargo build --release --locked
+export LECTOR_ASSETS="$PWD/target/prebuilt"
+./target/release/lector doctor --full
+```
+
+Both model types use the local name `kokoro_dur.onnx`. Lector detects their
+input and output types, converts timestamp estimates to integer frames where
+needed and checks the frame count against every waveform. `doctor --full`
+adds actual 1-, 500- and 510-token inference tests. For a permanent installation,
+choose an asset directory outside Cargo's disposable `target/` directory.
+
 This is a Rust executable plus model assets and external tools, not a standalone
 static distribution. The `ort` build downloads its matching native ONNX Runtime
 by default; building may therefore require network access even with `--locked`.
@@ -59,37 +80,88 @@ Custom compatible voices are allowed; their names use letters, digits and `_`.
 lector book.epub --dry-run                    # chapters and estimated duration
 lector inspect book.epub                     # extracted narration text
 lector inspect book.epub -o extracted.txt
-lector preview book.epub -o out/              # first 85 words, roughly 30 seconds
+lector preview book.epub -o out/              # first 85 words, roughly 25 seconds
 lector preview book.epub --chapters 3 --words 120 -v af_heart -o out/
+lector preview book.epub --chapters 3 --words 120 --dry-run
+lector book.pdf --pdf-outline-depth 2 --dry-run
 lector book.epub -o out/ --chapters 2-12 --exclude-chapters 6
+lector listen out/book.m4b
 mpv --sub-file=out/book.ass out/book.m4b
 ```
 
 Chapter numbers refer to the **full book's** `--dry-run` listing, starting at 1.
 Selections accept comma-separated numbers and inclusive ranges; exclusions are
 applied after inclusions. Use them to omit front matter, appendices, or unwanted
-sections. Preview uses a word budget, not an exact audio duration, and writes a
-separate `<book>-preview` output/checkpoint.
+sections. Preview and its dry run apply the same word budget and preserve the
+original chapter numbers. A preview uses `<book>-preview-<voice>-<fingerprint>`
+so different voices, excerpts and pronunciations can coexist.
 
 EPUB extraction follows spine order, uses EPUB3 navigation or EPUB2 NCX chapter
-boundaries, and falls back to headings when a resource has no navigation entries.
+boundaries, and falls back to headings when no navigation target resolves in a resource.
 Lists, tables, blockquotes and plain containers are included. Navigation pages,
 scripts and explicitly hidden/ARIA-hidden elements are skipped; CSS visibility
 rules are not evaluated. Navigation labels mark chapters without being narrated
 again. Inspect the extracted text before a long render.
 
-PDF extraction uses Poppler word boxes and font-size/layout heuristics. It can
-misread columns or remove small text; scanned PDFs need OCR elsewhere first.
+PDF extraction uses Poppler word boxes and top-level bookmarks. Set
+`--pdf-outline-depth 2` to include the next level, or `0` for layout only.
+The first bookmark on each page wins. Without `pdftohtml` or at least two
+distinct usable destinations, Lector uses layout-based headings. Extraction
+can misread columns or remove small text. Scanned PDFs need OCR elsewhere first.
 EPUB is preferable when available. Calibre conversions use private temporary
 directories, cleaned up on success or failure. Converted-book cover art is not
 currently retained.
+
+## Listen in your browser
+
+```sh
+lector listen out/book.m4b
+lector listen out/.book.ckpt
+lector listen out/book.m4b --no-open --port 8765
+lector listen old/chapter.mp3 --timings old/chapter.json --encoded-speed 1.25
+```
+
+From this checkout, `just listen out/book.m4b` builds and launches the player.
+Lector prints a temporary URL and opens it in your browser. It serves
+one book on `127.0.0.1` using an available port. Keep the command running while
+listening. Press Ctrl+C to stop it. Use `--no-open` to just print the URL.
+The page and controls are built into the binary and work offline.
+
+Click a word to play from there, choose a chapter or drag the timeline.
+Space toggles playback and the left and right arrows skip 15 seconds when the
+page has focus. Speed changes keep your place. On first play, new Lector M4Bs
+start at their encoded speed. For older files, specify the original render
+speed with `--encoded-speed` so that speed labels are accurate.
+
+**Automatic bookmarks** save your position and chosen speed about every five
+seconds during playback, on pause, after seeking and on speed changes. The
+player also tries to save when you leave the tab. Reopen the book with
+`lector listen` and press Play to continue. Choose **Start over** to return to
+the beginning. Finishing a book resets its position and keeps your speed.
+
+Bookmarks live in `$XDG_STATE_HOME/lector/bookmarks/` (by default,
+`~/.local/state/lector/bookmarks/`). Lector uses a hash of the title, author
+and timed words as the filename. A checkpoint and an export with matching
+text share a bookmark even if their audio runs at different speeds. The file
+stores only your position relative to the words and your preferred speed.
+
+For M4B, M4A, MP3 and WAV recordings, Lector uses `ffprobe` (part of FFmpeg)
+and looks for matching word timings beside the audio, first `.json`, then
+Lector's `.ass`. Use `--timings` to select a different file from the same render.
+The browser must support the audio codec. Alternatively, open a completed
+checkpoint to stream the original PCM as WAV, starting at 1.25×. This requires
+neither FFmpeg nor the model. For checkpoints over the WAV size limit (about
+25 hours of original audio), use the M4B.
 
 ## Voices and pronunciation
 
 ```sh
 lector voices
-lector book.epub -o out/ -v af_heart
-lector book.epub -o out/ -v bm_george --pronunciations names.json
+lector book.epub -o out/                       # Bella at 1.25×
+lector book.epub -o george/ -v bm_george -s 1  # George at 1× with eSpeak
+lector book.epub -o heart/ -v af_heart
+lector book.epub -o custom/ -v bm_george --pronunciations names.json
+lector preview book.epub --frontend misaki --chapters 3 -v bm_george -o out/
 ```
 
 A pronunciation file is a JSON object of **case-sensitive single words** to
@@ -100,24 +172,44 @@ spoken replacements:
 ```
 
 Surrounding punctuation is preserved, and subtitles retain the original spelling.
-Changing this dictionary requires a new render checkpoint. Voice prefixes infer
-the eSpeak language (`a` = en-us, `b` = en-gb, etc.); override with `--lang`.
+Voice prefixes infer the eSpeak language (`a` = en-us, `b` = en-gb, etc.).
+Use `--lang` to override the accent.
 English is the tested path. Other languages depend on eSpeak's phonemes matching
 the model vocabulary and may need additional language-specific processing.
+
+Bella in US English uses Misaki by default. Other voice and language combinations
+default to eSpeak. Use `--frontend espeak` or `--frontend misaki` to override
+the choice. eSpeak uses UTF-8 input and estimates word timing from phoneme
+weights. Misaki supports `en-gb` and `en-us` and maps display words to model
+token ranges, including multiword replacements and clock times. Unfamiliar words can use
+system eSpeak. If boundaries are ambiguous, Lector warns and uses eSpeak
+estimates for that passage. Unsupported model symbols produce warnings.
+
+Both paths plan headings and paragraphs separately, pack complete sentences
+within 510 model tokens and split long sentences at clauses or word boundaries.
+Common scene separators produce a short pause. Timing comes from model
+durations and can differ from audible word starts.
 
 ## Output and reuse
 
 ```sh
-lector book.epub -o out/ --speed 1.25 --bitrate 96 --export-timings
+lector book.epub -o out/ --bitrate 96 --export-timings
 lector reencode out/.book.ckpt -o faster/ --speed 1.5 --export-timings
 ```
 
 `--export-timings` adds word-level JSON and grouped SRT subtitles. ASS remains the
 word-highlighted format. `--line-words`, `--sub-font`, and `--sub-size` control ASS
-layout; line word count also controls SRT grouping. `--speed` supports 0.25–4.0
-using FFmpeg's pitch-preserving tempo filter. Chapters and subtitles use the same
-scaled timeline. Word alignment is estimated from model durations and phoneme
-weights; it is not a separately verified forced alignment.
+layout. Line word count also controls SRT grouping. Renders, previews and
+`reencode` default to 1.25×. Use `--speed 1` for the original speed, or choose
+a value from 0.25 to 4.0. FFmpeg applies pitch-preserving tempo changes to the
+original recording. Chapters and subtitles use the same scaled timeline.
+Subtitle lines end at chapter boundaries and long pauses.
+
+Once exported, the JSON and SRT are refreshed on every render or re-encode
+to the same destination, even without `--export-timings`. Keep the hidden
+`.<book>.timings` receipt alongside them. Lector stops before overwriting
+edited or unrecognized timing files, including exports from older versions.
+Move them aside or use a separate destination.
 
 Checkpoints are **kept by default** so `reencode` can change speed, bitrate and
 subtitle settings without loading a model, running eSpeak, or reopening the book.
@@ -126,21 +218,44 @@ art if available. An incomplete checkpoint must first be resumed with the origin
 render command. Use `--discard-checkpoint` to remove the cache after successful
 encoding; the older `--keep-checkpoint` flag remains accepted.
 
-The cache stores plaintext narration and 24 kHz mono 16-bit PCM (about **173 MB per
-hour**), plus timing records. Plan disk space accordingly.
+The cache stores plaintext narration, spoken replacements, phonemes, timing
+guides, chapter and paragraph positions, and 24 kHz mono 16-bit PCM
+(about **173 MB per hour**). Plan disk space accordingly.
+
+### Correct a pronunciation
+
+```sh
+lector book.epub -o first/ --frontend misaki --pronunciations names.json
+lector units first/.book.ckpt
+# Edit names.json, then render to a new destination.
+lector book.epub -o revised/ --frontend misaki --pronunciations names.json \
+  --reuse-from first/.book.ckpt
+```
+
+`units` lists 1-based passage numbers, chapter, paragraph, first word and
+timing method. `--reuse-from` validates a completed current checkpoint, copies
+matching audio and timings, and synthesizes changed passages. The source stays
+intact. Keep the model, tokenizer, voice, language, frontend and eSpeak version
+the same. Add `--regenerate-units 2,7-9` to force specific **destination**
+passages through synthesis. Editing a long passage may change numbering.
+To resume an interrupted revision, repeat its original command.
 
 ## Recovery and security
 
 Re-run the same command to resume. The checkpoint identifies the book, voice,
 model, tokenizer, eSpeak version, chapter selection, preview limit and pronunciation
 file. Changed inputs are rejected instead of mixing old and new narration. Move the
-checkpoint aside or choose another output directory to start over. Checkpoints
-from the earlier implementation lack these fingerprints and cannot resume into
-new synthesis; completed ones can still be passed to `reencode` after validation.
+checkpoint aside or choose another output directory to start over. Version 4
+changes speech preparation and voice indexing. Completed legacy checkpoints
+can still be passed to `reencode` after structural and word checks. Legacy
+checkpoints cannot resume or supply individual passages.
 
 A per-output lock excludes concurrent writers. Audio is synced before a journal
-record commits it. Recovery drops an incomplete final record and extra PCM tail;
-missing audio or corruption in a committed record produces an error. Filesystem
+record commits it. New records bind each unit to the plan hash, unit number,
+sample offset and audio checksum. Only a matching render can discard a torn
+tail after validating the committed prefix. Missing plans with existing data,
+audio without committed timings and corrupt records stop recovery and preserve
+the files. Re-encoding never repairs or writes into the checkpoint. Filesystem
 and storage hardware must honor sync operations for power-loss durability.
 
 FFmpeg failure is an error with diagnostics; no silent WAV fallback occurs, and
@@ -157,18 +272,45 @@ preflight limits archives to 10,000 entries, 64 MiB per decompressed entry,
 runtimes are not sandboxed by Lector; keep Poppler, Calibre, FFmpeg and eSpeak
 updated when handling untrusted inputs.
 
+See the [roadmap validation results](docs/validation-2026-12-11.md) for the
+model checks, listening trial and remaining manual checks.
+
 ## Development
 
 ```sh
-just check                # format, strict Clippy, Rust + downloader tests
+just check                # format, strict Clippy, Rust and Python tests
 just check-tools          # tests requiring eSpeak/FFmpeg/Poppler
 just audit                # scan locked Rust + Python packages against OSV
+just vendor-prebuilt      # install additional model under target/prebuilt/
+just check-models         # compare assets/ and target/prebuilt/
 ```
 
 CI runs these checks on stable Rust and Rust 1.92, plus `cargo audit` and a weekly
 advisory scan covering both the Rust application and Python exporter.
 The model and voice files are not committed. Tests that exercise the real model
 can be run with `python3 scripts/smoke.py --assets assets` after `cargo build`.
+The weekly and manually dispatched workflows also build both model types,
+exercise recovery and reuse, and compare word, chapter and subtitle timelines
+for two voices on the same two-chapter fixture at 1× and 1.5×.
+
+### Listening and timing checks
+
+Use two readings of identical text and a fresh listening directory. The
+audition tool applies constant gain to reach a shared loudness target with
+peak headroom, randomizes A/B, strips metadata and verifies both WAVs.
+It accepts Lector's unencoded `audio.s16` or audio files readable by FFmpeg.
+
+```sh
+python3 scripts/audition.py first/.book.ckpt/audio.s16 challenger.wav -o target/listen
+python3 scripts/word_marks.py out/book.json --template target/onsets.csv
+# Mark audible starts in seconds on the exact recording at its exported speed.
+python3 scripts/word_marks.py out/book.json --score target/onsets.csv
+```
+
+Record skips, repeats, invented words, voice changes and fatigue in
+`scores.csv` before opening `reveal.txt`. For timing checks, leave uncertain
+onsets blank and keep all rows in order. The report includes marked coverage,
+median and 90th percentile absolute errors and the count above 500 ms.
 
 - `src/`: source extraction, planning, synthesis, checkpointing, timing and output.
 - `scripts/assets.json`: pinned companion asset manifest.

@@ -29,3 +29,17 @@ class VendorTests(unittest.TestCase):
             self.assertEqual((path / 'voice.bin').read_bytes(), b'good')
             with patch('urllib.request.urlopen', side_effect=AssertionError('must reuse verified asset')):
                 vendor.fetch(entry, 'https://example.invalid', path)
+
+    def test_prebuilt_model_uses_local_name_and_preserves_other_models(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            entry = {'path': 'onnx/model.onnx', 'filename': 'kokoro_dur.onnx',
+                     'size': 4, 'sha256': hashlib.sha256(b'good').hexdigest()}
+            with patch('urllib.request.urlopen', return_value=io.BytesIO(b'good')):
+                vendor.fetch(entry, 'https://example.invalid', path)
+            model = path / entry['filename']
+            self.assertEqual(model.read_bytes(), b'good')
+            model.write_bytes(b'local')
+            with self.assertRaisesRegex(ValueError, 'different model'):
+                vendor.fetch(entry, 'https://example.invalid', path)
+            self.assertEqual(model.read_bytes(), b'local')

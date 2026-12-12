@@ -1,7 +1,9 @@
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::Duration;
 
 fn cli(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_lector"))
@@ -58,6 +60,235 @@ fn checkpoint(parent: &Path) -> std::path::PathBuf {
     dir
 }
 
+struct Listener {
+    child: Child,
+    host: String,
+    prefix: String,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Listener {
+    fn start(input: &Path) -> Self {
+        let mut server = Self {
+            child: Command::new(env!("CARGO_BIN_EXE_lector"))
+                .args(["listen", "--no-open"])
+                .arg(input)
+                .env("XDG_STATE_HOME", input.parent().unwrap().join("state"))
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+            host: String::new(),
+            prefix: String::new(),
+        };
+        let mut url = String::new();
+        BufReader::new(server.child.stdout.take().unwrap())
+            .read_line(&mut url)
+            .unwrap();
+        let (host, token) = url
+            .trim()
+            .strip_prefix("http://")
+            .unwrap()
+            .split_once('/')
+            .unwrap();
+        assert!(host.starts_with("127.0.0.1:"));
+        assert_eq!(token.len(), 33);
+        server.host = host.into();
+        server.prefix = format!("/{token}");
+        server
+    }
+
+    fn request(&self, method: &str, path: &str, extra: &str) -> (String, Vec<u8>) {
+        self.send(method, path, extra, "")
+    }
+
+    fn send(&self, method: &str, path: &str, extra: &str, body: &str) -> (String, Vec<u8>) {
+        let mut socket = TcpStream::connect(&self.host).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            socket,
+            "{method} {}{path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+            self.prefix, self.host, body.len()
+        )
+        .unwrap();
+        let mut response = vec![];
+        socket.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|chunk| chunk == b"\r\n\r\n")
+            .unwrap();
+        (
+            String::from_utf8(response[..split].to_vec()).unwrap(),
+            response[split + 4..].to_vec(),
+        )
+    }
+
+    fn book(&self) -> serde_json::Value {
+        self.json("book.json")
+    }
+
+    fn json(&self, name: &str) -> serde_json::Value {
+        let (head, body) = self.request("GET", name, "");
+        assert!(head.starts_with("HTTP/1.1 200"));
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn bookmark(&self, body: &str, status: u16) {
+        let headers = format!(
+            "Content-Type: application/json\r\nOrigin: http://{}\r\n",
+            self.host
+        );
+        let (head, _) = self.send("PUT", "bookmark", &headers, body);
+        assert!(head.starts_with(&format!("HTTP/1.1 {status}")), "{head}");
+    }
+}
+
+#[test]
+fn bookmarks_survive_restart_and_distinguish_books_with_the_same_title() {
+    let d = tempfile::tempdir().unwrap();
+    let cp = checkpoint(d.path());
+    let server = Listener::start(&cp);
+    assert!(server.json("bookmark").is_null());
+    server.bookmark(r#"{"position":0.375,"speed":1.5,"revision":2}"#, 204);
+    server.bookmark(r#"{"position":0.1,"speed":1.25,"revision":1}"#, 204);
+    let expected = serde_json::json!({"position":0.375,"speed":1.5});
+    assert_eq!(server.json("bookmark"), expected);
+    drop(server);
+
+    let other = d.path().join(".other.ckpt");
+    fs::create_dir(&other).unwrap();
+    for name in ["plan.json", "timed.jsonl"] {
+        let text = fs::read_to_string(cp.join(name)).unwrap();
+        fs::write(other.join(name), text.replace("Hello", "World")).unwrap();
+    }
+    fs::copy(cp.join("audio.s16"), other.join("audio.s16")).unwrap();
+    assert!(Listener::start(&other).json("bookmark").is_null());
+    let server = Listener::start(&cp);
+    assert_eq!(server.json("bookmark"), expected);
+    server.bookmark(r#"{"position":0,"speed":1.5,"revision":3}"#, 204);
+    drop(server);
+    assert_eq!(
+        Listener::start(&cp).json("bookmark"),
+        serde_json::json!({"position":0.,"speed":1.5})
+    );
+}
+
+#[test]
+fn bookmarks_follow_word_timing_across_renders_and_reset_to_zero() {
+    let d = tempfile::tempdir().unwrap();
+    let cp = checkpoint(d.path());
+    let log = cp.join("timed.jsonl");
+    let original = fs::read_to_string(&log).unwrap();
+    let delayed = original.replace("\"start_s\":0.0", "\"start_s\":0.25");
+    Listener::start(&cp).bookmark(r#"{"position":0.5,"speed":1.5,"revision":1}"#, 204);
+    fs::write(&log, &delayed).unwrap();
+    // Halfway through the word, even with a new quarter-second of silence.
+    assert_eq!(Listener::start(&cp).json("bookmark")["position"], 0.625);
+    fs::write(&log, original).unwrap();
+    Listener::start(&cp).bookmark(r#"{"position":0,"speed":1.5,"revision":2}"#, 204);
+    fs::write(&log, delayed).unwrap();
+    assert_eq!(Listener::start(&cp).json("bookmark")["position"], 0.);
+}
+
+#[test]
+fn invalid_bookmark_writes_are_rejected_and_broken_state_is_recoverable() {
+    let d = tempfile::tempdir().unwrap();
+    let cp = checkpoint(d.path());
+    let mut server = Listener::start(&cp);
+    for invalid in [
+        "invalid",
+        r#"{"position":1.1,"speed":1,"revision":1}"#,
+        r#"{"position":0,"speed":10,"revision":1}"#,
+    ] {
+        server.bookmark(invalid, 400);
+    }
+    server.bookmark(&"x".repeat(257), 413);
+    let body = r#"{"position":0.25,"speed":1.25,"revision":1}"#;
+    let (head, _) = server.send("PUT", "bookmark", "Origin: https://example.org\r\n", body);
+    assert!(head.starts_with("HTTP/1.1 403"));
+    assert!(server.json("bookmark").is_null());
+    server.bookmark(body, 204);
+    let file = fs::read_dir(d.path().join("state/lector/bookmarks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(file, b"{").unwrap();
+    assert!(server
+        .request("GET", "bookmark", "")
+        .0
+        .starts_with("HTTP/1.1 500"));
+    assert_eq!(server.book()["title"], "Fixture");
+    server.bookmark(body, 204);
+    assert_eq!(server.json("bookmark")["position"], 0.25);
+    server.prefix = "/".into();
+    server.bookmark(body, 405);
+}
+
+#[test]
+fn listen_streams_checkpoint_as_seekable_wav() {
+    let d = tempfile::tempdir().unwrap();
+    let cp = checkpoint(d.path());
+    let mut server = Listener::start(&cp);
+    let book = server.book();
+    assert_eq!(book["title"], "Fixture");
+    assert_eq!(book["initial_speed"], 1.25);
+    assert_eq!(book["encoded_speed"], 1.0);
+    assert_eq!(book["chapters"][0]["title"], "Start");
+    assert_eq!(book["lines"][0][0]["text"], "Hello");
+    let (head, empty) = server.request("HEAD", "audio", "");
+    assert!(
+        head.contains("Content-Length: 48044") && empty.is_empty(),
+        "{head}"
+    );
+    let (head, data) = server.request("GET", "audio", "Range: bytes=0-47\r\n");
+    assert!(head.starts_with("HTTP/1.1 206"));
+    assert!(head.contains("Content-Range: bytes 0-47/48044"));
+    assert_eq!(data.len(), 48);
+    assert_eq!(&data[..4], b"RIFF");
+    assert_eq!(&data[8..12], b"WAVE");
+    assert_eq!(&data[40..44], &48000u32.to_le_bytes());
+    assert_eq!(&data[44..], &[0; 4]);
+    let (_, tail) = server.request("GET", "audio", "Range: bytes=-7\r\n");
+    assert_eq!(tail, [0; 7]);
+    let (head, _) = server.request("GET", "audio", "Range: bytes=48044-\r\n");
+    assert!(head.starts_with("HTTP/1.1 416"));
+    assert!(server
+        .request("POST", "audio", "")
+        .0
+        .starts_with("HTTP/1.1 405"));
+    assert!(server
+        .request("GET", "plan.json", "")
+        .0
+        .starts_with("HTTP/1.1 404"));
+    server.prefix = "/".into();
+    assert!(server
+        .request("GET", "audio", "")
+        .0
+        .starts_with("HTTP/1.1 404"));
+}
+
+#[test]
+fn listen_reports_missing_or_broken_timings() {
+    let d = tempfile::tempdir().unwrap();
+    let audio = d.path().join("book.m4b");
+    fs::write(&audio, b"dummy").unwrap();
+    let run = || cli(&["listen", "--no-open", audio.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&run().stderr).contains("--timings"));
+    fs::write(audio.with_extension("ass"), "Dialogue: broken").unwrap();
+    assert!(String::from_utf8_lossy(&run().stderr).contains("missing ASS start"));
+    fs::write(audio.with_extension("json"), "bad JSON").unwrap();
+    assert!(String::from_utf8_lossy(&run().stderr).contains("book.json"));
+}
+
 #[test]
 fn epub_navigation_selection_and_text_export() {
     let d = tempfile::tempdir().unwrap();
@@ -86,6 +317,20 @@ fn epub_navigation_selection_and_text_export() {
         "/does/not/exist",
     ]));
     assert!(!text.contains("First prose") && text.contains("Second prose"));
+    let preview = success(cli(&[
+        "preview",
+        book,
+        "--dry-run",
+        "--chapters",
+        "2",
+        "--words",
+        "3",
+    ]));
+    assert!(
+        preview.contains("2. Second chapter  (3 words") && preview.contains("1 chapters, 3 words")
+    );
+    assert!(!preview.contains("First chapter"));
+    assert!(preview.contains("at 1.25x"));
     assert!(!cli(&["inspect", book, "--chapters", "3"]).status.success());
     assert!(!cli(&["inspect", book, "--exclude-chapters", "1-2"])
         .status
@@ -97,6 +342,14 @@ fn global_assets_option_before_subcommand() {
     let d = tempfile::tempdir().unwrap();
     let text = success(cli(&["--assets", d.path().to_str().unwrap(), "voices"]));
     assert!(text.contains("no voices"));
+    for voice in ["af_bella", "bm_george"] {
+        fs::write(d.path().join(format!("{voice}.bin")), []).unwrap();
+    }
+    let text = success(cli(&["--assets", d.path().to_str().unwrap(), "voices"]));
+    assert_eq!(text.matches("(default)").count(), 1);
+    assert!(text
+        .lines()
+        .any(|s| s.contains("af_bella") && s.contains("(default)")));
 }
 
 #[test]
@@ -135,10 +388,52 @@ fn failed_encoder_keeps_checkpoint_and_existing_outputs() {
 }
 
 #[test]
+fn reencode_never_repairs_damaged_checkpoints() {
+    for damage in ["missing", "empty", "torn", "extra", "mismatch"] {
+        let d = tempfile::tempdir().unwrap();
+        let cp = checkpoint(d.path());
+        let log = cp.join("timed.jsonl");
+        let pcm = cp.join("audio.s16");
+        match damage {
+            "missing" => fs::remove_file(&log).unwrap(),
+            "empty" => fs::write(&log, b"").unwrap(),
+            "torn" => fs::OpenOptions::new()
+                .append(true)
+                .open(&log)
+                .unwrap()
+                .write_all(b"{")
+                .unwrap(),
+            "extra" => fs::write(&pcm, vec![0; 48001]).unwrap(),
+            _ => fs::write(
+                &log,
+                fs::read_to_string(&log).unwrap().replace("Hello", "Other"),
+            )
+            .unwrap(),
+        }
+        let before = (fs::read(&pcm).unwrap(), fs::read(&log).ok());
+        let out = cli(&[
+            "reencode",
+            cp.to_str().unwrap(),
+            "-o",
+            d.path().to_str().unwrap(),
+        ]);
+        assert!(!out.status.success(), "{damage}");
+        assert_eq!(
+            (fs::read(&pcm).unwrap(), fs::read(&log).ok()),
+            before,
+            "{damage}"
+        );
+        assert!(!cp.join("meta.ff").exists());
+        assert!(!d.path().join("fixture.m4b").exists());
+    }
+}
+
+#[test]
 #[ignore = "requires ffmpeg and ffprobe; CI runs tool tests separately"]
 fn reencode_without_model_scales_chapters_and_exports() {
     let d = tempfile::tempdir().unwrap();
     let cp = checkpoint(d.path());
+    fs::write(cp.join("meta.ff"), b"original").unwrap();
     success(cli(&[
         "--assets",
         "/does/not/exist",
@@ -165,6 +460,13 @@ fn reencode_without_model_scales_chapters_and_exports() {
         .unwrap();
     let info: serde_json::Value = serde_json::from_str(&success(probe)).unwrap();
     assert_eq!(info["chapters"][0]["end_time"], "0.500000");
+    assert_eq!(info["format"]["tags"]["comment"], "Lector/1 2 test");
+    let audio = d.path().join("fixture.m4b");
+    let book = Listener::start(&audio).book();
+    assert_eq!(book["voice"], "test");
+    assert_eq!(book["encoded_speed"], 2.0);
+    assert_eq!(book["initial_speed"], 2.0);
+    assert_eq!(book["lines"][0][0]["end_s"], 0.5);
     let words: serde_json::Value =
         serde_json::from_slice(&fs::read(d.path().join("fixture.json")).unwrap()).unwrap();
     assert_eq!(words[0]["end_s"], 0.5);
@@ -172,6 +474,29 @@ fn reencode_without_model_scales_chapters_and_exports() {
         .unwrap()
         .contains("00:00:00,500"));
     assert!(cp.join("audio.s16").exists());
+    assert_eq!(fs::read(cp.join("meta.ff")).unwrap(), b"original");
+    let again = [
+        "reencode",
+        cp.to_str().unwrap(),
+        "-o",
+        d.path().to_str().unwrap(),
+    ];
+    success(cli(&again));
+    let json = d.path().join("fixture.json");
+    let words: serde_json::Value = serde_json::from_slice(&fs::read(&json).unwrap()).unwrap();
+    assert_eq!(words[0]["end_s"], 0.8);
+    assert!(fs::read_to_string(d.path().join("fixture.srt"))
+        .unwrap()
+        .contains("00:00:00,800"));
+    fs::remove_file(&json).unwrap();
+    let book = Listener::start(&audio).book();
+    assert_eq!(book["encoded_speed"], 1.25);
+    assert_eq!(book["lines"][0][0]["end_s"], 0.8);
+    let original = fs::read(&audio).unwrap();
+    fs::write(&json, b"manual changes").unwrap();
+    assert!(!cli(&again).status.success());
+    assert_eq!(fs::read(json).unwrap(), b"manual changes");
+    assert_eq!(fs::read(audio).unwrap(), original);
 }
 
 #[test]

@@ -15,18 +15,17 @@ fn char_len(s: &str) -> usize {
 }
 
 // count phonemes ignoring spaces + stress marks (move between isolated/in-context)
-fn stripped_len(s: &str) -> usize {
+pub fn stripped_len(s: &str) -> usize {
     s.chars()
         .filter(|&c| c != ' ' && c != '\u{02c8}' && c != '\u{02cc}')
         .count()
 }
 
 /// Robust word alignment: exact per-group pred_dur timeline, then place each
-/// display word on it by cumulative phoneme-length proportion. Tolerant of
-/// espeak function-word merges / number expansions; never drops or desyncs.
+/// display word on it by cumulative phoneme-length proportion. An estimate for eSpeak.
 pub fn align_words(
     words: &[String],
-    word_phonemes: &[String],
+    weights: &[usize],
     phonemes: &str,
     pred_dur: &[i64],
 ) -> Vec<Timed> {
@@ -93,8 +92,7 @@ pub fn align_words(
     let mut wcum = vec![0f64; w + 1];
     let mut wtot = 0f64;
     for wi in 0..w {
-        let ph = word_phonemes.get(wi).map(|s| s.as_str()).unwrap_or("");
-        let l = stripped_len(ph) as f64;
+        let l = weights[wi] as f64;
         wtot += if l > 0.0 { l } else { 1.0 };
         wcum[wi + 1] = wtot;
     }
@@ -127,6 +125,46 @@ pub fn align_words(
     result
 }
 
+/// Misaki carries each written word's exact input range, including any spaces
+/// inside expansions. Split only the spaces *between* display words in half.
+pub fn from_spans(words: &[String], spans: &[(usize, usize)], durations: &[i64]) -> Vec<Timed> {
+    let mut left = 2 * (durations[0] - 3).max(0);
+    let mut right = left;
+    words
+        .iter()
+        .zip(spans)
+        .map(|(text, &(a, b))| {
+            let start = left;
+            let frames: i64 = durations[a + 1..=b].iter().sum();
+            let space = if b + 2 < durations.len() {
+                durations[b + 1]
+            } else {
+                0
+            };
+            left = right + 2 * frames + space;
+            right = left + space;
+            Timed {
+                text: text.clone(),
+                start_s: start as f64 / 80.,
+                end_s: left as f64 / 80.,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn multiword_replacement_has_one_highlight() {
+    let t = from_spans(
+        &["API".into(), "here".into()],
+        &[(0, 3), (4, 5)],
+        &[5, 2, 2, 4, 2, 3, 6],
+    );
+    assert_eq!(t[0].start_s, 0.05);
+    assert_eq!(t[0].end_s, 0.275);
+    assert_eq!(t[1].start_s, t[0].end_s);
+    assert_eq!(t[1].end_s, 0.375);
+}
+
 /// Format seconds as an ASS "H:MM:SS.cc" timestamp.
 pub fn fmt_time(t: f64) -> String {
     let total_cs = (t * 100.0 + 0.5) as i64;
@@ -139,25 +177,32 @@ pub fn fmt_time(t: f64) -> String {
     format!("{h}:{m:02}:{s:02}.{cs:02}")
 }
 
-/// Concatenate per-unit timings onto one timeline, shifting by cumulative audio.
-pub fn merge_timed(units: &[Vec<Timed>], durations: &[f64]) -> Vec<Timed> {
-    let mut out = vec![];
-    let mut off = 0f64;
-    for (i, u) in units.iter().enumerate() {
-        for t in u {
-            out.push(Timed {
-                text: t.text.clone(),
-                start_s: t.start_s + off,
-                end_s: t.end_s + off,
-            });
+/// All subtitle formats share the same hard boundaries.
+pub fn groups<'a>(words: &'a [Timed], breaks: &[usize], max_words: usize) -> Vec<&'a [Timed]> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, w) in words.iter().enumerate() {
+        let n = i + 1 - start;
+        let stop = w
+            .text
+            .trim_end_matches(['"', '\'', '”', '’', ')', ']'])
+            .ends_with(['.', '!', '?', ':', ';']);
+        if n >= max_words
+            || (stop && n >= 4)
+            || breaks.binary_search(&(i + 1)).is_ok()
+            || words
+                .get(i + 1)
+                .is_none_or(|next| next.start_s - w.end_s >= 0.75)
+        {
+            lines.push(&words[start..=i]);
+            start = i + 1;
         }
-        off += durations[i];
     }
-    out
+    lines
 }
 
 /// Conventional grouped subtitles, useful outside ASS-capable players.
-pub fn to_srt(timed: &[Timed], max_words: usize) -> String {
+pub fn to_srt(groups: &[&[Timed]]) -> String {
     let stamp = |seconds: f64| {
         let ms = (seconds.max(0.0) * 1000.0).round() as u64;
         format!(
@@ -169,7 +214,7 @@ pub fn to_srt(timed: &[Timed], max_words: usize) -> String {
         )
     };
     let mut out = String::new();
-    for (i, words) in timed.chunks(max_words.max(1)).enumerate() {
+    for (i, words) in groups.iter().enumerate() {
         let text = words
             .iter()
             .map(|w| w.text.replace(['\n', '\r'], " "))

@@ -57,13 +57,13 @@ pub struct Doc {
 
 /// Load a book by extension. PDF natively; EPUB natively; other ebook formats
 /// via `ebook-convert` (calibre) to a temp EPUB when available.
-pub fn load(path: &str) -> Result<Doc> {
+pub fn load(path: &str, outline_depth: u8) -> Result<Doc> {
     let ext = Path::new(path)
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "pdf" => pdf_doc(path),
+        "pdf" => pdf_doc(path, outline_depth),
         "epub" => crate::epub::load(path),
         "mobi" | "azw" | "azw3" | "fb2" | "fbz" | "lit" | "pdb" | "htmlz" => {
             convert_then_epub(path)
@@ -73,16 +73,25 @@ pub fn load(path: &str) -> Result<Doc> {
 }
 
 // --- PDF: pdftotext spans -> clean blocks, with a global body size ---
-fn pdf_doc(path: &str) -> Result<Doc> {
+fn pdf_doc(path: &str, outline_depth: u8) -> Result<Doc> {
     let pages = crate::pdf::extract(path)?;
     let all: Vec<_> = pages.iter().flatten().cloned().collect();
     let body = crate::clean::detect_body_size(&all);
     let mut blocks = vec![];
-    for spans in &pages {
+    let outline = crate::pdf::outline(path, pages.len(), outline_depth);
+    for (i, spans) in pages.iter().enumerate() {
+        if let Some(label) = outline.get(&(i + 1)) {
+            blocks.push(Block::Chapter(label.clone()));
+        }
         if spans.is_empty() {
             continue;
         }
-        blocks.extend(crate::clean::page_blocks(spans, body));
+        for block in crate::clean::page_blocks(spans, body) {
+            blocks.push(match block {
+                Block::Heading(_, t) if !outline.is_empty() => Block::Para(t),
+                other => other,
+            });
+        }
     }
     let (title, author) = pdf_meta(path);
     Ok(Doc {

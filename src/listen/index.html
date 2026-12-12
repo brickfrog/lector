@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lector</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="player.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <span class="brand"><svg viewBox="0 0 28 28" aria-hidden="true"><path d="M3 12v5m5-10v14M14 3v22M20 8v12m5-9v6"/></svg>Lector</span>
+      <span id="voice"></span>
+    </header>
+    <h1 id="title">Opening book…</h1>
+    <p id="author"></p>
+    <p role="alert" id="error" hidden></p>
+    <section id="player" aria-label="Read along" hidden>
+      <div class="tools">
+        <label class="chapters">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11"/></svg>
+          <select id="chapter" aria-label="Chapter"></select>
+        </label>
+        <div id="speeds" role="group" aria-label="Narration speed"></div>
+      </div>
+      <div class="page">
+        <div id="previous" class="context"></div>
+        <div id="current"></div>
+        <div id="next" class="context"></div>
+      </div>
+      <div class="progress">
+        <span id="elapsed"></span>
+        <input id="seek" type="range" min="0" max="100000" value="0" aria-label="Seek in book">
+        <span id="duration"></span>
+      </div>
+      <div class="transport">
+        <button id="prev-chapter" title="Previous chapter" aria-label="Previous chapter">
+          <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 8 12l11 7Z"/></svg>
+        </button>
+        <button id="back" title="Back 15 seconds (left arrow)" aria-label="Back 15 seconds">
+          <svg class="skip" viewBox="0 0 32 32"><path d="m11 3-5 5 6 3M7 8a12 12 0 1 1-3 8"/><text x="16" y="21">15</text></svg>
+        </button>
+        <button id="play" title="Play (space)" aria-label="Play">
+          <svg viewBox="0 0 24 24"><path id="symbol" d="M6 4 20 12 6 20Z"/></svg>
+        </button>
+        <button id="forward" title="Forward 15 seconds (right arrow)" aria-label="Forward 15 seconds">
+          <svg class="skip" viewBox="0 0 32 32"><path transform="translate(32 0) scale(-1 1)" d="m11 3-5 5 6 3M7 8a12 12 0 1 1-3 8"/><text x="16" y="21">15</text></svg>
+        </button>
+        <button id="next-chapter" title="Next chapter" aria-label="Next chapter">
+          <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l11 7L5 19Z"/></svg>
+        </button>
+      </div>
+      <p id="hint">
+        <span id="status" role="status">Choose a word to play from there. Your place is saved automatically.</span>
+        <button id="restart" hidden>Start over</button>
+      </p>
+    </section>
+    <audio preload="metadata" id="audio"></audio>
+  </main>
+</body>
+</html>

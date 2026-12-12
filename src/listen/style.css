@@ -1,0 +1,72 @@
+:root {
+  color-scheme: light dark;
+  --ink: light-dark(#1b2927, #edf4f1);
+  --muted: light-dark(#556763, #a8bab5);
+  --teal: light-dark(#006e61, #69dbc3);
+  --on-teal: light-dark(#fff, #00342c);
+  --wash: color-mix(in srgb, var(--teal) 9%, transparent);
+  --soft: color-mix(in srgb, var(--ink) 6%, transparent);
+  --rule: color-mix(in srgb, var(--ink) 18%, transparent);
+  --mark: color-mix(in srgb, var(--teal) 23%, transparent);
+}
+* { box-sizing: border-box }
+body { margin: 0; color: var(--ink); font: 14px/1.5 system-ui, sans-serif }
+main { max-width: 788px; margin: auto; padding: clamp(16px, 5vw, 48px) 24px 20px }
+header, .brand, .tools, .chapters, #speeds, .progress, .transport {
+  display: flex; align-items: center; gap: 12px;
+}
+header { justify-content: space-between; margin-bottom: 26px }
+.brand { font-weight: 720; font-size: 17px; letter-spacing: -.03em; gap: 8px; color: var(--teal) }
+#voice { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; text-align: right }
+h1 { font-size: clamp(22px, 4vw, 32px); letter-spacing: -.035em; line-height: 1.2; margin: 0; overflow-wrap: anywhere }
+#author { color: var(--muted); margin: 5px 0 0; overflow-wrap: anywhere }
+#error { background: var(--soft); padding: 14px; border-radius: 10px }
+svg { display: block; width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round }
+.brand svg { width: 26px; height: 26px; stroke-width: 3 }
+button, select { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; touch-action: manipulation }
+button { display: inline-grid; place-items: center; padding: 0; border-radius: 50% }
+button:enabled:hover { background: var(--soft) }
+button:disabled { opacity: .28; cursor: default }
+:focus-visible { outline: 2px solid var(--teal); outline-offset: 3px }
+.tools { margin: 24px 0 12px; font-size: 13px; font-weight: 580 }
+.chapters { flex: 1; min-width: 0; position: relative }
+.chapters svg { position: absolute; left: 12px; width: 18px; pointer-events: none; color: var(--teal) }
+select { width: 100%; min-width: 0; height: 40px; padding: 0 8px 0 38px; border-radius: 10px; border: 1px solid var(--rule); text-overflow: ellipsis }
+option { background: Canvas; color: CanvasText }
+#speeds { background: var(--soft); border-radius: 10px; padding: 3px; gap: 2px; flex-wrap: wrap }
+#speeds button { flex: 1; min-width: 44px; padding: 0 10px; height: 34px; border-radius: 8px }
+#speeds [aria-pressed=true], #play { background: var(--teal); color: var(--on-teal) }
+.page {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(3.1em, auto) auto; align-items: center; gap: 12px;
+  padding: 22px 28px; border-radius: 16px; background: var(--wash);
+  font: clamp(20px, 3.6vw, 26px)/1.55 Georgia, serif;
+}
+.context { color: var(--muted); font-size: .72em; height: 1.55em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#current { overflow-wrap: anywhere; text-wrap: pretty }
+#current button { display: inline; border-radius: 4px; text-align: left; max-width: 100%; line-height: 1.28; vertical-align: baseline }
+#current button:hover { text-decoration: underline; text-decoration-thickness: 1px }
+#current button.active { background: var(--mark); box-shadow: 0 0 0 2px var(--mark) }
+.progress { margin: 20px 0 10px; color: var(--muted); font: 12px ui-monospace, monospace; font-variant-numeric: tabular-nums }
+input { flex: 1; min-width: 0; appearance: none; background: transparent; cursor: pointer; margin: 0; height: 28px }
+input::-webkit-slider-runnable-track { height: 5px; border-radius: 5px; background: linear-gradient(to right, var(--teal) var(--played, 0%), var(--rule) var(--played, 0%)) }
+input::-webkit-slider-thumb { appearance: none; height: 14px; width: 14px; margin-top: -4.5px; background: var(--teal); border-radius: 50% }
+input::-moz-range-track { background: var(--rule); height: 5px; border-radius: 5px }
+input::-moz-range-progress { background: var(--teal); height: 5px; border-radius: 5px }
+input::-moz-range-thumb { background: var(--teal); width: 14px; height: 14px; border: 0 }
+.transport { justify-content: center; gap: clamp(4px, 3vw, 22px) }
+.transport button { width: 44px; height: 44px }
+.skip { width: 30px; height: 30px }
+.skip text { font: bold 11px system-ui; text-anchor: middle; fill: currentColor; stroke: none }
+#play { width: 56px; height: 56px }
+#play:hover { filter: brightness(1.1) }
+#play svg { fill: currentColor; width: 26px; height: 26px }
+#hint { color: var(--muted); font-size: 12px; text-align: center; margin: 18px auto 0 }
+#restart[hidden] { display: none }
+#restart { padding: 4px 6px; border-radius: 6px; color: var(--teal); font-weight: 600 }
+@media (max-width: 560px) {
+  main { padding: 18px 14px }
+  header { margin-bottom: 18px }
+  .tools { flex-direction: column; align-items: stretch; gap: 8px; margin-top: 16px }
+  .page { padding: 14px 16px; grid-template-rows: auto minmax(4.65em, auto) auto; gap: 10px }
+  .progress { margin-top: 10px }
+}

@@ -10,10 +10,17 @@ import urllib.request
 
 
 def fetch(entry, base, destination):
-    target = destination / Path(entry['path']).name
-    if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == entry['sha256']:
-        print(f'verified {target.name}')
-        return
+    target = destination / entry.get('filename', Path(entry['path']).name)
+    if target.is_file():
+        with target.open('rb') as src:
+            digest = hashlib.sha256()
+            while chunk := src.read(65536):
+                digest.update(chunk)
+        if digest.hexdigest() == entry['sha256']:
+            print(f'verified {target.name}')
+            return
+        if 'filename' in entry:
+            raise ValueError(f'{target} contains a different model, use a new --out directory')
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=destination, delete=False) as out:
@@ -41,13 +48,18 @@ def fetch(entry, base, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=Path(os.environ.get('LECTOR_ASSETS', 'assets')))
+    parser.add_argument('--prebuilt', action='store_true', help='also fetch the pinned timestamped Kokoro ONNX model')
     args = parser.parse_args()
     manifest = json.loads(Path(__file__).with_name('assets.json').read_text())
     base = f"https://huggingface.co/{manifest['repository']}/resolve/{manifest['revision']}"
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.prebuilt:
+        graph = manifest['prebuilt']
+        fetch(graph, f"https://huggingface.co/{graph['repository']}/resolve/{graph['revision']}", args.out)
     for entry in manifest['files']:
         fetch(entry, base, args.out)
-    print('Model: run scripts/export_dur.py with --out pointing to this directory.')
+    if not args.prebuilt:
+        print('For the model, run scripts/export_dur.py or use --prebuilt in a fresh directory.')
 
 
 if __name__ == '__main__':

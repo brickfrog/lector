@@ -162,7 +162,7 @@ impl Extractor<'_> {
         let text = squeeze(&std::mem::take(&mut self.buffer));
         if !text.is_empty() {
             self.out.push(match self.heading {
-                Some(level) if self.marks.is_empty() => Block::Heading(level, text),
+                Some(level) => Block::Heading(level, text),
                 _ => Block::Para(text),
             });
         }
@@ -227,6 +227,7 @@ impl Extractor<'_> {
 }
 
 fn parse_xhtml(html: &str, marks: &[Mark], out: &mut Vec<Block>) {
+    let start = out.len();
     for mark in marks.iter().filter(|m| m.id.is_none()) {
         out.push(Block::Chapter(mark.title.clone()));
     }
@@ -239,11 +240,30 @@ fn parse_xhtml(html: &str, marks: &[Mark], out: &mut Vec<Block>) {
     };
     parser.visit(dom.root_element());
     parser.flush();
+    // A stale fragment link (or an anchor inside hidden content) must not
+    // disable heading-based chapter detection for the entire spine resource.
+    if out[start..].iter().any(|b| matches!(b, Block::Chapter(_))) {
+        for block in &mut out[start..] {
+            if let Block::Heading(_, text) = block {
+                *block = Block::Para(std::mem::take(text));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unresolved_navigation_falls_back_to_headings() {
+        let mut out = vec![];
+        let marks = [target(Path::new(""), "a.xhtml#missing", "Stale".into())];
+        parse_xhtml("<h1>One</h1><h2>Two</h2>", &marks, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Block::Heading(1, _), Block::Heading(2, _)]
+        ));
+    }
     #[test]
     fn blocks_inline_words_and_hidden_content() {
         let mut out = vec![];

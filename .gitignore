@@ -28,4 +28,5 @@ __pycache__/
 
 # retained render locks
 .*.lock
+.*.timings
 *.srt
