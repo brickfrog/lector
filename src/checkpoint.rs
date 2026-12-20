@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub fn digest(path: &Path) -> Result<String> {
@@ -95,21 +95,32 @@ struct Snapshot {
     dirty: bool,
 }
 
-fn inspect(dir: &Path, plan: &Plan, digest: &str) -> Result<Snapshot> {
-    plan.validate()?;
-    let log = dir.join("timed.jsonl");
-    let pcm = dir.join("audio.s16");
-    let actual = length(&pcm)?;
-    let mut audio = if actual > 0 {
-        Some(File::open(&pcm)?)
-    } else {
-        None
-    };
-    let mut records = Vec::new();
-    let mut log_end = 0;
-    let mut samples = 0u64;
-    if log.try_exists()? {
-        let mut input = BufReader::new(File::open(&log)?);
+/// Position immediately after the last verified newline and its PCM. A reader
+/// can poll pinned files while the writer appends. Never adopt a partial line
+/// or advance past any failed check, even when several units arrive at once.
+#[derive(Default)]
+pub struct Cursor {
+    pub units: usize,
+    pub samples: u64,
+    log_end: u64,
+}
+
+impl Cursor {
+    pub fn poll(
+        &mut self,
+        plan: &Plan,
+        digest: &str,
+        log: &mut File,
+        mut audio: Option<&mut File>,
+    ) -> Result<Vec<Rec>> {
+        log.seek(SeekFrom::Start(self.log_end))?;
+        if let Some(file) = audio.as_mut() {
+            file.seek(SeekFrom::Start(self.samples * 2))?;
+        }
+        let mut input = BufReader::new(log);
+        let mut records = Vec::new();
+        let mut log_end = self.log_end;
+        let mut samples = self.samples;
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -118,7 +129,7 @@ fn inspect(dir: &Path, plan: &Plan, digest: &str) -> Result<Snapshot> {
             }
             let record: Rec =
                 serde_json::from_slice(&line).context("corrupt committed checkpoint record")?;
-            let i = records.len();
+            let i = self.units + records.len();
             let text = plan
                 .units
                 .get(i)
@@ -127,7 +138,10 @@ fn inspect(dir: &Path, plan: &Plan, digest: &str) -> Result<Snapshot> {
             let end = samples
                 .checked_add(record.samples as u64)
                 .context("checkpoint sample count overflow")?;
-            anyhow::ensure!(end <= actual / 2,
+            let pcm = audio
+                .as_deref_mut()
+                .context("checkpoint audio missing or shorter than committed timings")?;
+            anyhow::ensure!(end <= pcm.metadata()?.len() / 2,
                 "checkpoint inconsistent: audio missing or shorter than committed timings; preserve it for recovery");
             match &record.commit {
                 Some(c) if plan.is_current() => {
@@ -137,10 +151,7 @@ fn inspect(dir: &Path, plan: &Plan, digest: &str) -> Result<Snapshot> {
                         i + 1
                     );
                     let mut sha = Sha256::new();
-                    let mut reader = audio
-                        .as_mut()
-                        .context("audio missing")?
-                        .take((end - samples) * 2);
+                    let mut reader = pcm.take((end - samples) * 2);
                     std::io::copy(&mut reader, &mut sha)?;
                     anyhow::ensure!(
                         reader.limit() == 0 && format!("{:x}", sha.finalize()) == c.pcm_sha256,
@@ -179,7 +190,32 @@ fn inspect(dir: &Path, plan: &Plan, digest: &str) -> Result<Snapshot> {
             log_end += line.len() as u64;
             records.push(record);
         }
+        self.units += records.len();
+        self.samples = samples;
+        self.log_end = log_end;
+        Ok(records)
     }
+}
+
+fn inspect(dir: &Path, plan: &Plan, digest: &str) -> Result<Snapshot> {
+    plan.validate()?;
+    let log = dir.join("timed.jsonl");
+    let pcm = dir.join("audio.s16");
+    let actual = length(&pcm)?;
+    let mut cursor = Cursor::default();
+    let records = if log.try_exists()? {
+        let mut audio = if actual > 0 {
+            Some(File::open(&pcm)?)
+        } else {
+            None
+        };
+        cursor.poll(plan, digest, &mut File::open(&log)?, audio.as_mut())?
+    } else {
+        vec![]
+    };
+    let Cursor {
+        samples, log_end, ..
+    } = cursor;
     anyhow::ensure!(actual == 0 || !records.is_empty(),
         "checkpoint has audio but no committed journal records; files preserved, use a fresh output directory");
     let audio_end = samples * 2;

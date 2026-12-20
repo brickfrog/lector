@@ -629,3 +629,102 @@ fn pdf_text_and_heading_extraction() {
     let plan = success(cli(&[input.to_str().unwrap(), "--dry-run"]));
     assert!(plan.contains("Chapter One") && plan.contains("1 chapters"));
 }
+
+#[test]
+fn live_listener_follows_only_verified_commits_and_keeps_snapshot_ranges() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let d = tempfile::tempdir().unwrap();
+    let lock = fs::File::create(d.path().join(".live.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let dir = d.path().join(".live.ckpt");
+    fs::create_dir(&dir).unwrap();
+    let passage = |chapter, text| {
+        json!({
+            "chapter":chapter, "paragraph":1, "first_word":chapter,
+            "speech":{"spoken":[text],"phonemes":"a","timing":{"spans":[[0,1]]}}
+        })
+    };
+    let plan = json!({
+        "version":4, "engine":"test", "frontend":"misaki", "title":"Live",
+        "units":["One","Two"], "chapters":[[0,"First"],[1,"Second"]],
+        "prepared":[passage(1,"One"),passage(2,"Two")]
+    })
+    .to_string();
+    fs::write(dir.join("plan.json"), &plan).unwrap();
+    let mut audio = fs::File::create(dir.join("audio.s16")).unwrap();
+    let mut journal = fs::File::create(dir.join("timed.jsonl")).unwrap();
+    let record = |index: usize, text: &str, data: &[u8]| {
+        json!({
+            "samples":24000, "timed":[{"text":text,"start_s":0.0,"end_s":1.0}],
+            "commit":{"plan":format!("{:x}",Sha256::digest(&plan)), "index":index,
+                      "offset":24000*index, "pcm_sha256":format!("{:x}",Sha256::digest(data))}
+        })
+    };
+    let server = Listener::start(&dir);
+    assert_eq!(server.book()["units"], 0);
+    assert!(server.request("GET", "audio", "").0.contains("404"));
+    let first = [1; 48000];
+    audio.write_all(&first).unwrap();
+    write!(journal, "{}", record(0, "One", &first)).unwrap();
+    // Even valid JSON is invisible before its terminating newline.
+    assert!(server
+        .request("GET", "book.json?after=0", "")
+        .0
+        .contains("204"));
+    writeln!(journal).unwrap();
+    let intro = server.book();
+    assert_eq!(intro["duration"], 1.);
+    assert_eq!(intro["units"], 1);
+    assert_eq!(intro["total"], 2);
+    assert_eq!(intro["chapters"].as_array().unwrap().len(), 1);
+    server.bookmark(r#"{"position":0.5,"speed":1.5,"revision":1}"#, 204);
+    let second = [2; 48000];
+    audio.write_all(&second).unwrap();
+    assert!(server.request("GET", "audio?units=2", "").0.contains("404"));
+    assert!(server
+        .request("GET", "audio", "Range: bytes=48044-\r\n")
+        .0
+        .contains("416"));
+    let good = journal.metadata().unwrap().len();
+    writeln!(journal, "{}", record(1, "Two", &first)).unwrap();
+    assert!(server
+        .request("GET", "book.json?after=1", "")
+        .0
+        .contains("500"));
+    assert!(journal.metadata().unwrap().len() > good);
+    assert!(server.request("GET", "audio?units=2", "").0.contains("404"));
+    // Simulate the writer restoring the bad record. Readers never repair it.
+    journal.set_len(good).unwrap();
+    use std::io::{Seek, SeekFrom};
+    journal.seek(SeekFrom::End(0)).unwrap();
+    writeln!(journal, "{}", record(1, "Two", &second)).unwrap();
+    let delta = server.json("book.json?after=1");
+    assert_eq!(delta["lines"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["lines"][0][0]["text"], "Two");
+    assert_eq!(delta["lines"][0][0]["start_s"], 1.);
+    assert_eq!(delta["chapters"][1]["start"], 1.);
+    assert_eq!(delta["duration"], 2.);
+    assert_eq!(delta["units"], 2);
+    assert!(server
+        .request("GET", "book.json?after=3", "")
+        .0
+        .contains("404"));
+    for (n, size, value) in [(1, 48044, 1), (2, 96044, 2)] {
+        let (head, tail) =
+            server.request("GET", &format!("audio?units={n}"), "Range: bytes=-4\r\n");
+        assert!(head.contains(&format!("/{size}\r\n")));
+        assert_eq!(tail, [value; 4]);
+    }
+    assert_eq!(
+        Listener::start(&dir).json("bookmark"),
+        json!({"position":0.5,"speed":1.5})
+    );
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        server
+            .request("GET", "audio?units=2", "Range: bytes=-4\r\n")
+            .1,
+        [2; 4]
+    );
+}

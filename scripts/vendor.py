@@ -49,6 +49,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, default=Path(os.environ.get('LECTOR_ASSETS', 'assets')))
     parser.add_argument('--prebuilt', action='store_true', help='also fetch the pinned timestamped Kokoro ONNX model')
+    parser.add_argument('--rocm', action='store_true', help='also fetch pinned Kokoro PyTorch weights and config')
     args = parser.parse_args()
     manifest = json.loads(Path(__file__).with_name('assets.json').read_text())
     base = f"https://huggingface.co/{manifest['repository']}/resolve/{manifest['revision']}"
@@ -56,9 +57,13 @@ def main():
     if args.prebuilt:
         graph = manifest['prebuilt']
         fetch(graph, f"https://huggingface.co/{graph['repository']}/resolve/{graph['revision']}", args.out)
+    if args.rocm:
+        model = manifest['rocm']
+        for entry in model['files']:
+            fetch(entry, f"https://huggingface.co/{model['repository']}/resolve/{model['revision']}", args.out)
     for entry in manifest['files']:
         fetch(entry, base, args.out)
-    if not args.prebuilt:
+    if not args.prebuilt and not args.rocm:
         print('For the model, run scripts/export_dur.py or use --prebuilt in a fresh directory.')
 
 

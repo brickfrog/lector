@@ -5,7 +5,7 @@ use crate::{ass, checkpoint, timing::Timed};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{env, fs, io::ErrorKind, path::PathBuf, sync::Mutex};
+use std::{env, fs, io::ErrorKind, path::PathBuf};
 
 #[derive(Serialize, Deserialize)]
 struct Bookmark {
@@ -26,7 +26,7 @@ pub(super) struct Store {
     path: Option<PathBuf>,
     starts: Vec<f64>,
     encoded_speed: f64,
-    last_revision: Mutex<u64>,
+    last_revision: u64,
 }
 
 fn state_dir() -> Option<PathBuf> {
@@ -42,7 +42,7 @@ fn state_dir() -> Option<PathBuf> {
 }
 
 impl Store {
-    pub(super) fn new(book: &Book, words: &[Timed]) -> Self {
+    pub(super) fn new<'a>(book: &Book, text: impl Iterator<Item = &'a str>) -> Self {
         let mut key = Sha256::new();
         let mut field = |text: &str| {
             key.update((text.len() as u64).to_le_bytes());
@@ -50,20 +50,23 @@ impl Store {
         };
         field(&book.title);
         field(&book.author);
-        let mut starts = Vec::with_capacity(words.len() + 2);
-        starts.push(0.);
-        for word in words {
+        for word in text {
             // Match the text a listener gets from an ASS-only export.
-            field(ass::escape(&word.text).trim());
-            starts.push(word.start_s.min(book.duration));
+            field(ass::escape(word).trim());
         }
-        starts.push(book.duration);
         Self {
             path: state_dir().map(|dir| dir.join(format!("{:x}.json", key.finalize()))),
-            starts,
+            starts: vec![0., book.duration],
             encoded_speed: book.encoded_speed,
-            last_revision: Mutex::new(0),
+            last_revision: 0,
         }
+    }
+
+    pub(super) fn extend(&mut self, words: &[Timed], duration: f64) {
+        self.starts.pop();
+        self.starts
+            .extend(words.iter().map(|w| w.start_s.min(duration)));
+        self.starts.push(duration);
     }
 
     pub(super) fn read(&self) -> Result<Vec<u8>> {
@@ -75,11 +78,13 @@ impl Store {
         };
         let saved: Bookmark = serde_json::from_slice(&bytes)?;
         ensure!(
-            saved.interval < self.starts.len() - 1
-                && (0.0..=1.).contains(&saved.fraction)
-                && (0.25..=4.).contains(&saved.speed),
+            (0.0..=1.).contains(&saved.fraction) && (0.25..=4.).contains(&saved.speed),
             "invalid saved bookmark"
         );
+        // A previous render may have reached words we have not synthesized yet.
+        if saved.interval >= self.starts.len() - 1 {
+            return Ok(b"null".to_vec());
+        }
         let start = self.starts[saved.interval];
         let end = self.starts[saved.interval + 1];
         let position = start + (end - start) * saved.fraction;
@@ -100,10 +105,9 @@ impl Store {
         .then_some(update)
     }
 
-    pub(super) fn save(&self, update: Update) -> Result<()> {
+    pub(super) fn save(&mut self, update: Update) -> Result<()> {
         // An earlier periodic update can arrive after the tab's final save.
-        let mut latest = self.last_revision.lock().unwrap();
-        if update.revision < *latest {
+        if update.revision < self.last_revision {
             return Ok(());
         }
         // Keep a reset at zero even if a later render adds leading silence.
@@ -124,7 +128,7 @@ impl Store {
         let path = self.path.as_ref().context("no bookmark directory")?;
         fs::create_dir_all(path.parent().unwrap())?;
         checkpoint::atomic_write(path, &serde_json::to_vec(&saved)?)?;
-        *latest = update.revision;
+        self.last_revision = update.revision;
         Ok(())
     }
 }

@@ -22,6 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--assets', type=Path, required=True)
     parser.add_argument('--binary', type=Path, default=Path('target/debug/lector'))
+    parser.add_argument('--device', choices=['cpu', 'rocm'], default='cpu')
     parser.add_argument('--frontend', choices=['espeak', 'misaki'])
     args = parser.parse_args()
     binary, assets = args.binary.resolve(), args.assets.resolve()
@@ -43,7 +44,8 @@ def main():
         dictionary = root / 'names.json'
         dictionary.write_text('{"Lector":"Lek tor"}')
         frontend = ['--frontend', args.frontend] if args.frontend else []
-        common = [source, '-o', out, '--no-cover', '-j', '2', '--pronunciations', dictionary,
+        backend = ['--device', 'rocm'] if args.device == 'rocm' else ['-j', '2']
+        common = [source, '-o', out, '--no-cover', *backend, '--pronunciations', dictionary,
                   '--export-timings', *frontend]
         run(*common)
         assert not attack.exists(), 'book text was interpreted as an option'
@@ -82,7 +84,7 @@ def main():
         assert abs(scaled[-1]['end_s'] * 1.5 - words[-1]['end_s'] * 1.25) < 1e-8
         for budget in [12, 8]:
             run('preview', source, '-o', out, '--words', budget, '--chapters', '2', '--no-cover',
-                '-j', '2', *frontend)
+                *backend, *frontend)
         previews = [json.loads(p.read_text()) for p in out.glob('.book-preview-af_bella-*.ckpt/plan.json')]
         assert sorted(sum(len(u.split()) for u in p['units']) for p in previews) == [8, 12]
         assert all(p['prepared'][0]['chapter'] == 2 for p in previews)

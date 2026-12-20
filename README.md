@@ -1,7 +1,8 @@
 # lector
 
 Turn a book into a chaptered audiobook (`.m4b`) and a word-highlighted read-along
-subtitle track (`.ass`). Narration runs locally using Kokoro and ONNX Runtime.
+subtitle track (`.ass`). Kokoro runs locally on the CPU by default. An optional
+ROCm backend runs on supported AMD GPUs.
 The default is **Bella (`af_bella`) at 1.25×** with US English pronunciation
 from Misaki. Read along in your browser with `lector listen`, play both files in
 mpv, or open the M4B in an audiobook player.
@@ -37,7 +38,7 @@ revision and verified SHA-256 hashes; each asset is replaced only after it passe
 verification. The exporter pins its model revision, writes a checksum sidecar,
 and validates the ONNX graph. Exporting requires several GB of available memory
 and downloads a CPU PyTorch environment. The exported model is roughly 326 MB.
-Python is **not** needed for subsequent narration.
+CPU narration runs without Python after setup.
 
 ### Optional prebuilt model
 
@@ -73,6 +74,31 @@ Select one complete asset directory; files are never mixed across directories.
 For an installed binary, set `LECTOR_ASSETS` to an absolute path. `doctor` checks
 external tools, pinned companion asset hashes, and actual model inference.
 Custom compatible voices are allowed; their names use letters, digits and `_`.
+
+### Optional AMD GPU acceleration
+
+The supplied setup targets Linux x86-64 and AMD RDNA 4 (gfx120X), tested on a
+Radeon RX 9060 XT. It requires `uv`, access to the GPU and `/dev/kfd`, and
+about 7 GB for the Python 3.13 environment in `$XDG_DATA_HOME/lector/rocm`
+(default `~/.local/share/lector/rocm`), plus model weights and download caches.
+
+```sh
+just setup-rocm                       # one time, includes real inference checks
+just read book.epub out/ rocm         # render and open the player together
+just render-gpu book.epub out/        # render without opening the player
+lector doctor --device rocm --full
+lector preview book.epub --device rocm -o samples/
+lector book.epub --device rocm -o out/ --listen
+```
+
+Setup downloads the AMD PyTorch runtime, pinned Kokoro weights, tokenizer and
+voices. The ROCm path needs no ONNX export. One offline Python worker stays
+loaded for the render. Lector still handles pronunciation, timing, recovery
+and encoding. GPU initialization takes a few seconds, so the CPU can be faster
+for short previews. A GPU error stops the render. Resume with the same device
+and command. Use separate output directories when comparing backends, since
+each has its own checkpoint identity. The `-j` thread option applies to CPU
+inference only.
 
 ## Read, inspect, and preview
 
@@ -114,6 +140,21 @@ currently retained.
 
 ## Listen in your browser
 
+Use `just read book.epub out/` for CPU or `just read book.epub out/ rocm` for
+GPU playback during rendering. The equivalent CLI option is `--listen`. Add
+`--no-open` to print the URL without launching a browser. The player remains
+available after encoding. Closing the tab lets the render continue. Ctrl+C
+stops the combined command, including any unfinished render.
+
+To listen in a separate process, run `just listen out/.book.ckpt` as soon as
+the renderer prints the checkpoint path. The player waits for the first
+passage, checks for updates every few seconds, and adds chapters and words as
+they become available. It can seek anywhere in the verified audio. At the
+current end, playback waits and continues automatically as more audio arrives.
+Press Pause to cancel that wait. Restart an interrupted render with its
+original command to continue adding audio. Older, unversioned checkpoints
+must be complete before playback.
+
 ```sh
 lector listen out/book.m4b
 lector listen out/.book.ckpt
@@ -148,8 +189,9 @@ stores only your position relative to the words and your preferred speed.
 For M4B, M4A, MP3 and WAV recordings, Lector uses `ffprobe` (part of FFmpeg)
 and looks for matching word timings beside the audio, first `.json`, then
 Lector's `.ass`. Use `--timings` to select a different file from the same render.
-The browser must support the audio codec. Alternatively, open a completed
-checkpoint to stream the original PCM as WAV, starting at 1.25×. This requires
+The browser must support the audio codec. Alternatively, open a
+checkpoint to stream the original PCM as WAV. Standalone checkpoints start at
+1.25× and `--listen` uses the selected render speed on first play. This requires
 neither FFmpeg nor the model. For checkpoints over the WAV size limit (about
 25 hours of original audio), use the M4B.
 
@@ -277,12 +319,15 @@ model checks, listening trial and remaining manual checks.
 
 ## Development
 
+The player tests use Node.js 20 or newer and its built-in test runner.
+
 ```sh
-just check                # format, strict Clippy, Rust and Python tests
+just check                # format, strict Clippy, Rust, player and Python tests
 just check-tools          # tests requiring eSpeak/FFmpeg/Poppler
 just audit                # scan locked Rust + Python packages against OSV
 just vendor-prebuilt      # install additional model under target/prebuilt/
 just check-models         # compare assets/ and target/prebuilt/
+python3 scripts/smoke.py --binary target/release/lector --assets assets --device rocm
 ```
 
 CI runs these checks on stable Rust and Rust 1.92, plus `cargo audit` and a weekly

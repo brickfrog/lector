@@ -1,5 +1,5 @@
 //! A single book, on loopback only. Routes never turn a URL into a filesystem path.
-use super::Playlist;
+use super::{Pages, Playlist};
 use crate::SR;
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -12,7 +12,7 @@ use std::{
 use tiny_http::{Header, Method, Request, Response, ResponseBox, Server, StatusCode};
 
 pub(super) struct Audio {
-    file: Mutex<File>,
+    pub(super) file: Arc<Mutex<File>>,
     prefix: Vec<u8>,
     length: u64,
     mime: &'static str,
@@ -37,11 +37,38 @@ impl Audio {
             "file too large for this platform"
         );
         Ok(Self {
-            file: Mutex::new(file),
+            file: Arc::new(Mutex::new(file)),
             prefix,
             length,
             mime,
         })
+    }
+
+    pub(super) fn growing(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        ensure!(file.metadata()?.is_file(), "expected a PCM file");
+        Ok(Self {
+            file: Arc::new(Mutex::new(file)),
+            prefix: vec![],
+            length: 0,
+            mime: "audio/wav",
+        })
+    }
+
+    // Keep the header and every range request for this URL at the same length.
+    fn snapshot(&self, bytes: u64) -> Result<Arc<Self>> {
+        let prefix = wav_header(bytes)?;
+        let length = bytes + prefix.len() as u64;
+        ensure!(
+            usize::try_from(length).is_ok(),
+            "file too large for this platform"
+        );
+        Ok(Arc::new(Self {
+            file: self.file.clone(),
+            prefix,
+            length,
+            mime: self.mime,
+        }))
     }
 
     fn response(self: &Arc<Self>, range: Option<&str>) -> ResponseBox {
@@ -149,20 +176,23 @@ struct Player {
     host: String,
     base: String,
     audio: Arc<Audio>,
-    playlist: Playlist,
+    playlist: Mutex<Playlist>,
 }
 
 impl Player {
     fn bookmark(&self, req: &mut Request) -> Result<ResponseBox> {
-        let store = &self.playlist.bookmark;
         match req.method() {
-            Method::Get | Method::Head => Ok(content("application/json", store.read()?)),
+            Method::Get | Method::Head => Ok(content(
+                "application/json",
+                self.playlist.lock().unwrap().bookmark.read()?,
+            )),
             Method::Put => {
                 let Some(size @ 1..=256) = req.body_length() else {
                     return Ok(Response::empty(413).boxed());
                 };
                 let mut body = vec![0; size];
                 req.as_reader().read_exact(&mut body)?;
+                let store = &mut self.playlist.lock().unwrap().bookmark;
                 let Some(update) = store.parse(&body) else {
                     return Ok(Response::empty(400).boxed());
                 };
@@ -172,6 +202,53 @@ impl Player {
             _ => Ok(Response::empty(405)
                 .with_header(header("Allow", "GET, HEAD, PUT"))
                 .boxed()),
+        }
+    }
+
+    fn media(&self, route: &str, range: Option<&str>) -> Result<ResponseBox> {
+        let mut playlist = self.playlist.lock().unwrap();
+        let Playlist { pages, bookmark } = &mut *playlist;
+        let invalid = || Response::empty(404).boxed();
+        match pages {
+            Pages::Fixed(json) => Ok(match route {
+                "book.json" => content("application/json", json.clone()),
+                "audio" => self.audio.response(range),
+                _ => invalid(),
+            }),
+            Pages::Growing(live) => {
+                let (path, query) = route.split_once('?').unwrap_or((route, ""));
+                let parameter = |key| query.strip_prefix(key)?.parse::<usize>().ok();
+                match path {
+                    "book.json" => {
+                        let after = if query.is_empty() {
+                            0
+                        } else if let Some(n) = parameter("after=") {
+                            n
+                        } else {
+                            return Ok(invalid());
+                        };
+                        live.refresh(&mut self.audio.file.lock().unwrap(), bookmark)?;
+                        if after > live.units() {
+                            return Ok(invalid());
+                        }
+                        if !query.is_empty() && after == live.units() {
+                            return Ok(Response::empty(204).boxed());
+                        }
+                        Ok(content("application/json", live.json(after)?))
+                    }
+                    "audio" => {
+                        let units = parameter("units=");
+                        if !query.is_empty() && units.is_none() {
+                            return Ok(invalid());
+                        }
+                        let Some(bytes) = live.bytes(units) else {
+                            return Ok(invalid());
+                        };
+                        Ok(self.audio.snapshot(bytes)?.response(range))
+                    }
+                    _ => Ok(invalid()),
+                }
+            }
         }
     }
 
@@ -213,9 +290,11 @@ impl Player {
                 "text/css; charset=utf-8",
                 include_bytes!("style.css").as_slice(),
             ),
-            Some("book.json") => content("application/json", self.playlist.json.clone()),
-            Some("audio") => self.audio.response(get("Range")),
-            _ => Response::empty(404).boxed(),
+            Some(path) => self.media(path, get("Range")).unwrap_or_else(|error| {
+                eprintln!("Playback unavailable: {error:#}");
+                Response::empty(500).boxed()
+            }),
+            None => Response::empty(404).boxed(),
         }
     }
 
@@ -235,7 +314,12 @@ impl Player {
     }
 }
 
-pub(super) fn serve(audio: Audio, playlist: Playlist, port: u16, launch: bool) -> Result<()> {
+pub(super) fn start(
+    audio: Audio,
+    playlist: Playlist,
+    port: u16,
+    launch: bool,
+) -> Result<std::thread::JoinHandle<()>> {
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).context("bind local player")?;
     let host = socket.local_addr()?.to_string();
     let server = Server::from_listener(socket, None).map_err(anyhow::Error::from_boxed)?;
@@ -247,25 +331,25 @@ pub(super) fn serve(audio: Audio, playlist: Playlist, port: u16, launch: bool) -
         host,
         base,
         audio: Arc::new(audio),
-        playlist,
+        playlist: Mutex::new(playlist),
     };
     println!("{url}");
     io::stdout().flush()?;
-    eprintln!("Listening locally. Press Ctrl+C to stop.");
     if launch {
         if let Err(error) = open::that_detached(&url) {
             eprintln!("Could not open the browser ({error}). Open the URL above.");
         }
     }
-    std::thread::scope(|scope| {
-        // A paused media transfer must not prevent a new seek or page load.
-        for _ in 0..4 {
-            scope.spawn(|| {
-                for req in server.incoming_requests() {
-                    player.handle(req);
-                }
-            });
-        }
-    });
-    Ok(())
+    Ok(std::thread::spawn(move || {
+        std::thread::scope(|scope| {
+            // A paused media transfer must not prevent a new seek or page load.
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for req in server.incoming_requests() {
+                        player.handle(req);
+                    }
+                });
+            }
+        })
+    }))
 }

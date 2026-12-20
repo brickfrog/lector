@@ -23,6 +23,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      - run: node --test tests/player.test.cjs
       - run: cargo test --locked -- --ignored
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - if: matrix.toolchain == 'stable'

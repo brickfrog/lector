@@ -1,5 +1,6 @@
 //! Read-along playback and local bookmarks for a single selected book.
 mod bookmark;
+mod live;
 mod server;
 
 use crate::{
@@ -19,7 +20,7 @@ use std::{
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// Rendered M4B, MP3, M4A, WAV, or completed .<book>.ckpt directory
+    /// Rendered M4B, MP3, M4A, WAV, or in-progress/completed .<book>.ckpt directory
     input: PathBuf,
     /// Word JSON or Lector ASS file (default: matching .json, then .ass)
     #[arg(long, value_name = "FILE")]
@@ -52,8 +53,13 @@ struct Book {
     chapters: Vec<Chapter>,
 }
 
+enum Pages {
+    Fixed(Arc<[u8]>),
+    Growing(Box<live::Live>),
+}
+
 struct Playlist {
-    json: Arc<[u8]>,
+    pages: Pages,
     bookmark: bookmark::Store,
 }
 
@@ -110,17 +116,24 @@ impl Book {
             book: &self,
             lines: timing::groups(words, &breaks, 14),
         })?;
+        let mut bookmark = bookmark::Store::new(&self, words.iter().map(|w| w.text.as_str()));
+        bookmark.extend(words, self.duration);
         Ok(Playlist {
-            json: json.into(),
-            bookmark: bookmark::Store::new(&self, words),
+            pages: Pages::Fixed(json.into()),
+            bookmark,
         })
     }
 }
 
-fn checkpoint_book(dir: &Path) -> Result<(Audio, Playlist)> {
+fn checkpoint_book(dir: &Path, initial_speed: f64) -> Result<(Audio, Playlist)> {
     let (parent, slug) = checkpoint::location(dir)?;
+    let bytes = fs::read(dir.join("plan.json"))?;
+    let plan: Plan = serde_json::from_slice(&bytes)?;
+    if plan.is_current() {
+        return live::open(dir, slug, plan, checkpoint::hash(&bytes), initial_speed);
+    }
+    // Legacy journals have no per-record binding to their plan or PCM.
     let _lock = checkpoint::lock(&parent.join(format!(".{slug}.lock")))?;
-    let plan: Plan = serde_json::from_slice(&fs::read(dir.join("plan.json"))?)?;
     let records = checkpoint::complete(dir, &plan)?;
     let timeline = output::timeline(&plan, records, 1.);
     let book = Book {
@@ -129,7 +142,7 @@ fn checkpoint_book(dir: &Path) -> Result<(Audio, Playlist)> {
         voice: plan.voice,
         duration: timeline.duration,
         encoded_speed: 1.,
-        initial_speed: DEFAULT_SPEED,
+        initial_speed,
         chapters: plan
             .chapters
             .into_iter()
@@ -163,7 +176,7 @@ fn recording(path: &Path, args: &Args) -> Result<(Audio, Playlist)> {
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         _ => bail!(
-            "expected an audiobook or completed .<book>.ckpt directory. Render a source book first"
+            "expected an audiobook or in-progress/completed .<book>.ckpt directory. Render a source book first"
         ),
     };
     let audio = Audio::open(path, mime, false)?;
@@ -236,6 +249,13 @@ fn recording(path: &Path, args: &Args) -> Result<(Audio, Playlist)> {
     Ok((audio, book.playlist(&words, vec![])?))
 }
 
+pub fn during_render(dir: &Path, speed: f64, launch: bool) -> Result<std::thread::JoinHandle<()>> {
+    let (audio, playlist) = checkpoint_book(dir, speed)?;
+    let player = server::start(audio, playlist, 0, launch)?;
+    eprintln!("Listening locally. Ctrl+C stops playback and interrupts rendering.");
+    Ok(player)
+}
+
 pub fn run(args: Args) -> Result<()> {
     let path =
         fs::canonicalize(&args.input).with_context(|| format!("open {}", args.input.display()))?;
@@ -244,11 +264,15 @@ pub fn run(args: Args) -> Result<()> {
             args.timings.is_none() && args.encoded_speed.is_none(),
             "a checkpoint already has its own word timings and original speed"
         );
-        checkpoint_book(&path)?
+        checkpoint_book(&path, DEFAULT_SPEED)?
     } else {
         recording(&path, &args)?
     };
-    server::serve(audio, playlist, args.port, !args.no_open)
+    let player = server::start(audio, playlist, args.port, !args.no_open)?;
+    eprintln!("Listening locally. Press Ctrl+C to stop.");
+    player
+        .join()
+        .map_err(|_| anyhow::anyhow!("local player stopped unexpectedly"))
 }
 
 #[cfg(test)]
@@ -278,7 +302,10 @@ mod tests {
             end_s: start_s + 1.,
         });
         let playlist = book().playlist(&words, vec![]).unwrap();
-        let data: serde_json::Value = serde_json::from_slice(&playlist.json).unwrap();
+        let Pages::Fixed(json) = playlist.pages else {
+            panic!()
+        };
+        let data: serde_json::Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(data["chapters"][0]["start"], 0.);
         assert_eq!(data["lines"][0][0]["text"], "Word");
         assert_eq!(data["lines"][1][0]["start_s"], 1.);

@@ -29,28 +29,47 @@ function locate(items, start, time) {
 }
 
 function setup(book, saved) {
-  const { chapters, lines, encoded_speed: encoded } = book;
+  const { lines, encoded_speed: encoded } = book;
+  let chapters = book.chapters;
+  const growing = () => book.units < book.total;
+  // WAV range requests must keep the same length. Switch snapshots only when
+  // playback or a seek needs a passage outside the loaded recording.
+  let loaded = book.units, boundary = book.duration, waiting = false;
+  const more = () => loaded < book.units;
+  const source = () => loaded == null ? "audio" : "audio?units=" + loaded;
   const chapter = el("chapter"), seek = el("seek"), current = el("current");
-  const duration = () => Number.isFinite(audio.duration) ? audio.duration : book.duration;
+  const duration = () => loaded == null && Number.isFinite(audio.duration) ? audio.duration : book.duration;
   let speed = saved?.speed ?? book.initial_speed;
-  let resume = saved?.position ?? 0;
+  let pending = { time: saved?.position ?? 0, playing: false, initial: true };
   let lineIndex = -1, chapterIndex = -1, active = null, frame;
   document.title = book.title + " · Lector";
   el("title").textContent = book.title;
   el("author").textContent = book.author;
   const voice = book.voice.replace(/^[a-z][fm]_/, "").replaceAll("_", " ");
   el("voice").textContent = voice.charAt(0).toUpperCase() + voice.slice(1);
-  chapters.forEach((c, i) => {
-    const label = chapters.length > 1 ? (i + 1) + " · " + c.title : c.title;
-    chapter.add(new Option(label, i));
-  });
+  function listChapters() {
+    chapter.replaceChildren();
+    chapters.forEach((c, i) => {
+      const label = chapters.length > 1 ? (i + 1) + " · " + c.title : c.title;
+      chapter.add(new Option(label, i));
+    });
+    chapterIndex = -1;
+  }
+  listChapters();
+
+  function showProgress() {
+    const label = el("render");
+    label.hidden = !growing();
+    const progress = book.units + " of " + book.total + " passages ready";
+    label.textContent = waiting ? "Waiting for more audio · " + progress : progress;
+  }
 
   const status = el("status"), restart = el("restart");
-  let ready = false, lastSent = 0, revision = 0, last = saved;
+  let lastSent = 0, revision = 0, last = saved;
   async function save() {
-    if (!ready || audio.error || !audio.readyState) return;
+    if (pending || audio.error || !audio.readyState) return;
     // Browser and container durations can differ slightly due to codec padding.
-    const finished = audio.ended || audio.currentTime >= duration();
+    const finished = !growing() && !more() && (audio.ended || audio.currentTime >= duration());
     const position = finished ? 0 : Math.min(audio.currentTime, Math.max(0, book.duration - 0.001));
     if (last?.position === position && last.speed === speed) return;
     lastSent = performance.now();
@@ -75,14 +94,41 @@ function setup(book, saved) {
     }
   }
 
+  function loadLatest(time, playing) {
+    pending = { time, playing, initial: false };
+    waiting = false;
+    loaded = book.units;
+    boundary = book.duration;
+    audio.src = source();
+    showProgress();
+  }
+
   function jump(time) {
-    resume = 0;
-    audio.currentTime = Math.max(0, Math.min(duration(), time));
+    const playing = pending?.playing ?? (!audio.paused || waiting);
+    time = Math.max(0, Math.min(duration(), time));
+    if (more() && time >= boundary) return loadLatest(time, playing);
+    if (pending) {
+      pending.time = time;
+      pending.initial = false;
+      return;
+    }
+    audio.currentTime = time;
+    if (waiting) {
+      waiting = false;
+      showProgress();
+      play();
+    }
     update();
   }
   restart.onclick = () => { jump(0); save(); };
 
   async function play() {
+    if (pending) {
+      pending.playing = true;
+      return;
+    }
+    if (more() && (audio.ended || audio.currentTime >= boundary)) return loadLatest(boundary, true);
+    if (audio.ended && growing()) return waitForAudio();
     try {
       await audio.play();
       el("error").hidden = true;
@@ -92,9 +138,9 @@ function setup(book, saved) {
     }
   }
 
+  const text = line => line?.map(w => w.text).join(" ") || "";
   function showLine(index) {
     lineIndex = index;
-    const text = line => line?.map(w => w.text).join(" ") || "";
     el("previous").textContent = text(lines[index - 1]?.slice(-8));
     el("next").textContent = text(lines[index + 1]);
     current.replaceChildren();
@@ -107,7 +153,7 @@ function setup(book, saved) {
   }
 
   function update() {
-    const t = audio.currentTime;
+    const t = pending?.time ?? audio.currentTime;
     const ch = locate(chapters, c => c.start, t);
     if (chapterIndex !== ch) {
       chapterIndex = ch;
@@ -158,8 +204,15 @@ function setup(book, saved) {
     el("speeds").append(button);
   }
 
-  const toggle = () => audio.paused ? play() : audio.pause();
-  const skip = seconds => jump(audio.currentTime + seconds * audio.playbackRate);
+  function toggle() {
+    if (pending) pending.playing = !pending.playing;
+    else if (waiting) waiting = false;
+    else if (audio.paused) return play();
+    else return audio.pause();
+    showProgress();
+    transport();
+  }
+  const skip = seconds => jump((pending?.time ?? audio.currentTime) + seconds * audio.playbackRate);
   chapter.onchange = () => jump(chapters[chapter.selectedIndex].start);
   el("prev-chapter").onclick = () => jump(chapters[chapterIndex - 1].start);
   el("next-chapter").onclick = () => jump(chapters[chapterIndex + 1].start);
@@ -180,11 +233,15 @@ function setup(book, saved) {
     update();
     if (!audio.paused) frame = requestAnimationFrame(tick);
   }
-  audio.onplay = audio.onpause = () => {
-    const name = audio.paused ? "Play" : "Pause";
+  function transport() {
+    const playing = pending?.playing ?? (!audio.paused || waiting);
+    const name = playing ? "Pause" : "Play";
     el("play").setAttribute("aria-label", name);
     el("play").title = name + " (space)";
-    el("symbol").setAttribute("d", audio.paused ? "M6 4 20 12 6 20Z" : "M6 5h3v14H6Z M15 5h3v14h-3Z");
+    el("symbol").setAttribute("d", !playing ? "M6 4 20 12 6 20Z" : "M6 5h3v14H6Z M15 5h3v14h-3Z");
+  }
+  audio.onplay = audio.onpause = () => {
+    transport();
     cancelAnimationFrame(frame);
     tick();
     if (audio.paused) save();
@@ -195,23 +252,71 @@ function setup(book, saved) {
     update();
     if (!audio.paused && !audio.seeking && performance.now() - lastSent >= 5000) save();
   };
-  audio.onseeked = audio.onended = save;
+  function waitForAudio() {
+    waiting = true;
+    showProgress();
+    transport();
+  }
+  audio.onseeked = save;
+  audio.onended = () => {
+    if (pending) return;
+    save();
+    if (more()) loadLatest(boundary, true);
+    else if (growing()) waitForAudio();
+  };
   document.addEventListener("visibilitychange", () => { if (document.hidden) save(); });
   window.addEventListener("pagehide", save);
   audio.onloadedmetadata = () => {
+    if (!pending) return;
+    const { time, playing, initial } = pending;
+    pending = null;
     changeSpeed(speed);
-    if (resume > 0 && resume < duration()) {
-      jump(resume);
-      status.textContent = "Resumed at " + clock(audio.currentTime / audio.playbackRate) + ".";
-      restart.hidden = false;
+    if (time > 0 && time <= duration()) {
+      audio.currentTime = time;
+      if (initial) {
+        status.textContent = "Resumed at " + clock(time / audio.playbackRate) + ".";
+        restart.hidden = false;
+      }
     }
     // Opening an idle tab must not overwrite another tab's progress.
-    last = { position: audio.currentTime, speed };
-    ready = true;
+    if (initial) last = { position: audio.currentTime, speed };
+    if (playing) play();
+    transport();
+    update();
   };
+
+  async function follow() {
+    try {
+      const response = await fetch("book.json?after=" + book.units);
+      if (response.status === 500) {
+        el("render").textContent = "Couldn’t verify new audio. Check the Lector terminal.";
+        return;
+      }
+      if (!response.ok) throw new Error();
+      if (response.status !== 204) {
+        const delta = await response.json();
+        for (const line of delta.lines) lines.push(line);
+        book.units = delta.units;
+        book.duration = delta.duration;
+        if (chapters.length !== delta.chapters.length) {
+          chapters = delta.chapters;
+          listChapters();
+        }
+        if (waiting && more()) loadLatest(boundary, true);
+        el("next").textContent = text(lines[lineIndex + 1]);
+        update();
+      }
+      showProgress();
+    } catch {
+      el("render").textContent = "Can’t load new passages. Retrying…";
+    }
+    if (growing()) setTimeout(follow, 3000);
+  }
+  showProgress();
+  if (growing()) setTimeout(follow, 3000);
   audio.onerror = () => fail("Could not play this recording. Check that Lector is still running or try the completed checkpoint for WAV playback.");
   audio.preservesPitch = true;
-  audio.src = "audio";
+  audio.src = source();
   changeSpeed(speed);
   el("player").hidden = false;
 }
@@ -222,15 +327,28 @@ async function getJSON(path) {
   return response.json();
 }
 
-Promise.all([
-  getJSON("book.json"),
-  getJSON("bookmark").catch(() => {
+async function openBook() {
+  const book = await getJSON("book.json");
+  if (!book.lines.length && book.units < book.total) {
+    el("title").textContent = book.title;
+    el("author").textContent = book.author;
+    el("render").hidden = false;
+    el("render").textContent = "Waiting for the first passage…";
+    setTimeout(start, 2000);
+    return;
+  }
+  if (!book.lines.length) throw new Error("No word timings found.");
+  const saved = await getJSON("bookmark").catch(() => {
     el("status").textContent = "Couldn’t load your bookmark. Check the Lector terminal.";
     return null;
-  }),
-])
-  .then(([book, saved]) => setup(book, saved))
-  .catch(error => {
+  });
+  setup(book, saved);
+}
+
+function start() {
+  openBook().catch(error => {
     el("title").textContent = "Could not open book";
     fail(error.message);
   });
+}
+start();

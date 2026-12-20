@@ -1,4 +1,5 @@
 //! Both supported Kokoro graphs produce 24 kHz mono audio and per-token durations.
+use crate::{asset, checkpoint, rocm};
 use anyhow::{anyhow, ensure, Result};
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::{Outlet, Tensor, TensorElementType as Type};
@@ -41,10 +42,35 @@ impl Graph {
     }
 }
 
-pub struct Synth {
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq)]
+pub enum Device {
+    Cpu,
+    #[value(alias = "gpu")]
+    Rocm,
+}
+
+impl Device {
+    pub fn model_id(self) -> Result<String> {
+        match self {
+            Self::Cpu => checkpoint::digest(&asset("kokoro_dur.onnx")),
+            Self::Rocm => rocm::model_id(),
+        }
+    }
+}
+
+struct Onnx {
     session: Session,
+    graph: Graph,
+}
+
+enum Backend {
+    Cpu(Box<Onnx>),
+    Rocm(rocm::Worker),
+}
+
+pub struct Synth {
+    backend: Backend,
     voice: Vec<f32>,
-    pub graph: Graph,
 }
 
 fn style_offset(tokens: usize) -> Result<usize> {
@@ -78,7 +104,7 @@ fn validate(wav: &[f32], dur: &[i64], n: usize) -> Result<()> {
 }
 
 impl Synth {
-    pub fn new(model: &Path, voice_bin: &Path, threads: usize) -> Result<Self> {
+    pub fn new(device: Device, voice_bin: &Path, threads: usize) -> Result<Self> {
         let bytes = std::fs::read(voice_bin)?;
         ensure!(
             bytes.len() == 510 * 256 * 4,
@@ -95,6 +121,39 @@ impl Synth {
             voice.iter().all(|v| v.is_finite()),
             "voice contains non-finite values"
         );
+        let backend = match device {
+            Device::Cpu => Backend::Cpu(Box::new(Onnx::new(&asset("kokoro_dur.onnx"), threads)?)),
+            Device::Rocm => Backend::Rocm(rocm::Worker::start()?),
+        };
+        Ok(Self { backend, voice })
+    }
+
+    pub fn graph(&self) -> Option<Graph> {
+        match &self.backend {
+            Backend::Cpu(cpu) => Some(cpu.graph),
+            Backend::Rocm(_) => None,
+        }
+    }
+
+    pub fn run(&mut self, tokens: Vec<i64>) -> Result<(Vec<f32>, Vec<i64>)> {
+        let off = style_offset(tokens.len())?;
+        let n = tokens.len() + 2;
+        let mut ids = Vec::with_capacity(n);
+        ids.push(0);
+        ids.extend(tokens);
+        ids.push(0);
+        let style = &self.voice[off..off + 256];
+        let (wave, dur) = match &mut self.backend {
+            Backend::Cpu(cpu) => cpu.run(ids, style)?,
+            Backend::Rocm(worker) => worker.run(&ids, style)?,
+        };
+        validate(&wave, &dur, n)?;
+        Ok((wave, dur))
+    }
+}
+
+impl Onnx {
+    fn new(model: &Path, threads: usize) -> Result<Self> {
         let environment = ort::init().with_name("lector").build().map_err(oe)?;
         let session = Session::builder(&environment)
             .map_err(oe)?
@@ -105,23 +164,13 @@ impl Synth {
             .commit_from_file(model)
             .map_err(oe)?;
         let graph = Graph::detect(&session)?;
-        Ok(Self {
-            session,
-            voice,
-            graph,
-        })
+        Ok(Self { session, graph })
     }
 
-    pub fn run(&mut self, tokens: Vec<i64>) -> Result<(Vec<f32>, Vec<i64>)> {
-        let off = style_offset(tokens.len())?;
-        let n = tokens.len() + 2;
-        let mut ids = Vec::with_capacity(n);
-        ids.push(0);
-        ids.extend(tokens);
-        ids.push(0);
+    fn run(&mut self, ids: Vec<i64>, style: &[f32]) -> Result<(Vec<f32>, Vec<i64>)> {
+        let n = ids.len();
         let input = Tensor::from_array(([1, n], ids)).map_err(oe)?;
-        let style =
-            Tensor::from_array(([1, 256], self.voice[off..off + 256].to_vec())).map_err(oe)?;
+        let style = Tensor::from_array(([1, 256], style.to_vec())).map_err(oe)?;
         let speed = match self.graph {
             Graph::Export => Tensor::from_array(([1], vec![1i32])).map_err(oe)?.upcast(),
             Graph::Timestamped => Tensor::from_array(([1], vec![1f32])).map_err(oe)?.upcast(),
@@ -153,7 +202,6 @@ impl Synth {
                 frames(raw)?
             }
         };
-        validate(wav, &dur, n)?;
         Ok((wav.to_vec(), dur))
     }
 }

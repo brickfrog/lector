@@ -17,6 +17,7 @@ mod listen;
 mod output;
 mod pdf;
 mod plan;
+mod rocm;
 mod source;
 mod synth;
 mod timing;
@@ -30,6 +31,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+use synth::Device;
 
 const SR: usize = 24000;
 const WPM: f64 = 170.0; // Kokoro's rough speaking rate, for estimates only
@@ -121,6 +123,10 @@ struct RenderArgs {
     #[arg(long, requires = "reuse_from", value_name = "RANGES")]
     regenerate_units: Option<String>,
 
+    /// Inference backend (ROCm requires just setup-rocm)
+    #[arg(long, value_enum, default_value = "cpu")]
+    device: Device,
+
     /// onnxruntime threads [default: all cores]
     #[arg(short = 'j', long, value_name = "N")]
     threads: Option<usize>,
@@ -132,6 +138,14 @@ struct RenderArgs {
     /// Delete reusable audio/timings after successful encoding
     #[arg(long, conflicts_with = "keep_checkpoint")]
     discard_checkpoint: bool,
+
+    /// Start the local player during rendering and keep it running after encoding
+    #[arg(long, conflicts_with = "dry_run")]
+    listen: bool,
+
+    /// With --listen, print the URL without opening a browser
+    #[arg(long, requires = "listen")]
+    no_open: bool,
 
     /// Parse and plan only: print the chapter breakdown and exit
     #[arg(long)]
@@ -179,10 +193,12 @@ impl std::ops::Deref for RenderArgs {
 enum Cmd {
     /// List installed voices
     Voices,
-    /// Open a local read-along player for a rendered book or completed checkpoint
+    /// Play a rendered book or follow a checkpoint while it renders
     Listen(listen::Args),
     /// Check external tools, asset integrity and model compatibility
     Doctor {
+        #[arg(long, value_enum, default_value = "cpu")]
+        device: Device,
         #[arg(short, long, default_value = DEFAULT_VOICE)]
         voice: String,
         /// Also run inference on short and near-limit model inputs
@@ -380,7 +396,11 @@ fn main() -> Result<()> {
             list_voices();
             Ok(())
         }
-        Some(Cmd::Doctor { voice, full }) => doctor(&voice, full),
+        Some(Cmd::Doctor {
+            voice,
+            full,
+            device,
+        }) => doctor(&voice, full, device),
         Some(Cmd::Listen(args)) => listen::run(args),
         Some(Cmd::Preview { words, mut render }) => {
             render.preview_words = Some(words as usize);
@@ -488,6 +508,10 @@ fn run_render(cli: RenderArgs) -> Result<()> {
         }
         bail!("voice '{voice}' not found; run scripts/vendor.py or choose an installed voice with -v: {}", have.join(", "));
     }
+    anyhow::ensure!(
+        cli.device == Device::Cpu || cli.threads.is_none(),
+        "-j applies only to the CPU backend"
+    );
     let threads = cli.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -506,7 +530,6 @@ fn run_render(cli: RenderArgs) -> Result<()> {
             s
         }
     };
-    let model = asset("kokoro_dur.onnx");
     let tokenizer = asset("tokenizer.json");
     let mut prep = Preparer::new(&tokenizer, espeak_lang, frontend)?;
     let dictionary = if let Some(path) = &cli.pronunciations {
@@ -529,7 +552,7 @@ fn run_render(cli: RenderArgs) -> Result<()> {
         espeak_lang,
         frontend,
         espeak.stdout,
-        checkpoint::digest(&model)?,
+        cli.device.model_id()?,
         checkpoint::digest(&tokenizer)?,
         checkpoint::digest(&voice_bin)?,
     ))?);
@@ -552,7 +575,7 @@ fn run_render(cli: RenderArgs) -> Result<()> {
     }
     let out_dir = &cli.out;
     fs::create_dir_all(out_dir)?;
-    let _lock = checkpoint::lock(&out_dir.join(format!(".{slug}.lock")))?;
+    let render_lock = checkpoint::lock(&out_dir.join(format!(".{slug}.lock")))?;
     output::manage_timings(out_dir, &slug, cli.export_timings)?;
     let ckpt = out_dir.join(format!(".{slug}.ckpt"));
     let plan_path = ckpt.join("plan.json");
@@ -565,15 +588,16 @@ fn run_render(cli: RenderArgs) -> Result<()> {
     if !existing {
         checkpoint::require_fresh(&ckpt)?;
     }
+    let backend = match cli.device {
+        Device::Cpu => format!("CPU, {threads} threads"),
+        Device::Rocm => "ROCm".to_string(),
+    };
     println!(
-        "{fname} -> {}  [voice {voice} ({espeak_lang}), {:?}, speed {}x, {} threads]",
+        "{fname} -> {}  [voice {voice} ({espeak_lang}), {:?}, speed {}x, {backend}]",
         out_dir.join(format!("{slug}.m4b")).display(),
         frontend,
-        cli.speed,
-        threads
+        cli.speed
     );
-    let mut synth = synth::Synth::new(&model, &voice_bin, threads)
-        .context("init Kokoro (check assets with doctor)")?;
     let plan: Plan = if existing {
         let p: Plan = serde_json::from_slice(&fs::read(&plan_path)?)?;
         anyhow::ensure!(
@@ -598,12 +622,28 @@ fn run_render(cli: RenderArgs) -> Result<()> {
         .transpose()
         .context("invalid --regenerate-units")?
         .unwrap_or_default();
+    let mut synth = synth::Synth::new(cli.device, &voice_bin, threads)
+        .context("init Kokoro (check assets with doctor)")?;
     if !existing {
         fs::create_dir_all(&ckpt)?;
         checkpoint::sync_dir(out_dir)?;
         checkpoint::atomic_write(&plan_path, &serde_json::to_vec(&plan)?)?;
     }
     let mut journal = checkpoint::Journal::resume(&ckpt, &plan)?;
+    let player = if cli.listen {
+        Some(listen::during_render(&ckpt, cli.speed, !cli.no_open)?)
+    } else {
+        let command = if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+            "just"
+        } else {
+            "lector"
+        };
+        println!(
+            "Listen while rendering in another terminal: {command} listen '{}'",
+            ckpt.to_string_lossy().replace('\'', "'\\''")
+        );
+        None
+    };
     let done = journal.next;
     if done > 0 {
         println!("resuming: {done}/{} units committed", units.len());
@@ -645,15 +685,21 @@ fn run_render(cli: RenderArgs) -> Result<()> {
             };
             let done_run = (i + 1 - done) as f64;
             let eta = elapsed / done_run * (units.len() - i - 1) as f64;
+            // GPU kernel initialization dominates the first unit.
+            let eta = if cli.device == Device::Rocm && done_run == 1. && i + 1 < units.len() {
+                "warming up".into()
+            } else {
+                fmt_dur(eta)
+            };
             print!(
-                "\r  unit {}/{}  audio {audio_min:.0}min  RTF {rtf:.2}x  ETA {}   ",
+                "\r  unit {}/{}  audio {audio_min:.0}min  RTF {rtf:.2}x  ETA {eta}   ",
                 i + 1,
                 units.len(),
-                fmt_dur(eta)
             );
             std::io::stdout().flush().ok();
         }
     }
+    drop(synth);
     drop(journal);
     println!();
     if reuse.is_some() {
@@ -666,10 +712,17 @@ fn run_render(cli: RenderArgs) -> Result<()> {
     } else {
         println!("checkpoint kept: {}", ckpt.display());
     }
+    drop(render_lock);
+    if let Some(player) = player {
+        println!("Rendering complete. Press Ctrl+C to stop the player.");
+        player
+            .join()
+            .map_err(|_| anyhow::anyhow!("local player stopped unexpectedly"))?;
+    }
     Ok(())
 }
 
-fn doctor(voice: &str, full: bool) -> Result<()> {
+fn doctor(voice: &str, full: bool, device: Device) -> Result<()> {
     let mut errors = vec![];
     println!("assets: {}", asset("").display());
     for (tool, arg, required) in [
@@ -710,31 +763,46 @@ fn doctor(voice: &str, full: bool) -> Result<()> {
             )),
         }
     }
-    let model = asset("kokoro_dur.onnx");
-    let model_metadata = asset("kokoro_dur.json");
-    let pinned = manifest["prebuilt"]["sha256"]
-        .as_str()
-        .context("missing prebuilt hash")?;
-    let hash = checkpoint::digest(&model)
-        .context("model missing; use scripts/vendor.py --prebuilt in a fresh directory")?;
-    let prebuilt = hash == pinned;
-    if prebuilt {
-        println!("ok: pinned prebuilt model checksum");
-    } else if model_metadata.try_exists()? {
-        let metadata: serde_json::Value = serde_json::from_slice(&fs::read(model_metadata)?)?;
-        if metadata["sha256"].as_str() != Some(hash.as_str()) {
-            errors.push("model checksum differs from export metadata".into());
-        } else {
-            println!("ok: model checksum");
+    let prebuilt = if device == Device::Rocm {
+        device.model_id()?;
+        println!("ok: pinned ROCm model and config checksums");
+        false
+    } else {
+        let model_metadata = asset("kokoro_dur.json");
+        let pinned = manifest["prebuilt"]["sha256"]
+            .as_str()
+            .context("missing prebuilt hash")?;
+        let hash = device
+            .model_id()
+            .context("model missing; use scripts/vendor.py --prebuilt in a fresh directory")?;
+        let prebuilt = hash == pinned;
+        if prebuilt {
+            println!("ok: pinned prebuilt model checksum");
+        } else if model_metadata.try_exists()? {
+            let metadata: serde_json::Value = serde_json::from_slice(&fs::read(model_metadata)?)?;
+            if metadata["sha256"].as_str() != Some(hash.as_str()) {
+                errors.push("model checksum differs from export metadata".into());
+            } else {
+                println!("ok: model checksum");
+            }
         }
-    }
+        prebuilt
+    };
     if errors.is_empty() {
-        let mut synth = synth::Synth::new(&model, &asset(&format!("{voice}.bin")), 1)?;
-        if synth.graph == synth::Graph::Timestamped {
-            anyhow::ensure!(prebuilt, "timestamped graph differs from pinned model");
-        } else if !asset("kokoro_dur.json").exists() {
-            println!("note: local export has no checksum sidecar; checking inference only");
-        }
+        let mut synth = synth::Synth::new(device, &asset(&format!("{voice}.bin")), 1)?;
+        let kind = match synth.graph() {
+            Some(synth::Graph::Timestamped) => {
+                anyhow::ensure!(prebuilt, "timestamped graph differs from pinned model");
+                "Timestamped"
+            }
+            Some(synth::Graph::Export) => {
+                if !asset("kokoro_dur.json").exists() {
+                    println!("note: local export has no checksum sidecar; checking inference only");
+                }
+                "Export"
+            }
+            None => "ROCm",
+        };
         let lang = infer_lang(voice);
         let mut prep = Preparer::new(
             &asset("tokenizer.json"),
@@ -744,7 +812,7 @@ fn doctor(voice: &str, full: bool) -> Result<()> {
         let speech = prep.prepare(&["Ready."], 1)?;
         let tokens = prep.ids(&speech)?;
         synth.run(tokens.clone())?;
-        println!("ok: {:?} model inference and duration output", synth.graph);
+        println!("ok: {kind} model inference and duration output");
         if full {
             for n in [1, 500, 510] {
                 let sample = tokens.iter().copied().cycle().take(n).collect();

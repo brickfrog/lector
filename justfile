@@ -11,7 +11,20 @@ build:
 render book outdir=".":
     cargo run --release --locked -- {{quote(book)}} -o {{quote(outdir)}}
 
-# open a rendered audiobook or completed checkpoint in the local player
+# install the optional AMD GPU runtime and verify Kokoro on the card
+setup-rocm:
+    bash scripts/setup_rocm.sh
+    cargo run --release --locked -- doctor --device rocm --full
+
+# render on an AMD GPU after setup-rocm
+render-gpu book outdir=".":
+    cargo run --release --locked -- {{quote(book)}} -o {{quote(outdir)}} --device rocm
+
+# render and open the read-along player together, e.g. just read book.epub out/ rocm
+read book outdir="." device="cpu":
+    cargo run --release --locked -- {{quote(book)}} -o {{quote(outdir)}} --device {{quote(device)}} --listen
+
+# play an audiobook or follow a checkpoint while it renders
 listen book:
     cargo run --release --locked -- listen {{quote(book)}}
 
@@ -36,6 +49,7 @@ check:
     cargo fmt --check
     cargo clippy --locked --all-targets -- -D warnings
     cargo test --locked
+    node --test tests/player.test.cjs
     python3 -m unittest discover -s scripts -p 'test_*.py'
 
 # tests requiring installed external tools
