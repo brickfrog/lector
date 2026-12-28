@@ -3,7 +3,7 @@
 # requires-python = ">=3.11,<3.14"
 # dependencies = [
 #   "kokoro==0.9.4", "torch==2.15.0", "onnx==1.23.2", "onnxscript==0.7.2",
-#   "huggingface-hub==2.4.0", "transformers==5.22.2",
+#   "huggingface-hub==2.4.0", "transformers==5.25.0",
 # ]
 # [tool.uv.sources]
 # torch = { index = "pytorch-cpu" }
