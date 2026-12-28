@@ -12,6 +12,6 @@ uv pip install --python "$venv/bin/python" \
     --index-url https://repo.amd.com/rocm/whl/gfx120X-all/ \
     'torch==2.11.0+rocm7.13.0' 'numpy==2.4.6'
 uv pip install --python "$venv/bin/python" \
-    'kokoro==0.9.4' 'transformers==5.22.2' 'huggingface-hub==2.4.0'
+    'kokoro==0.9.4' 'transformers==5.25.0' 'huggingface-hub==2.4.0'
 uv pip check --python "$venv/bin/python"
 python3 scripts/vendor.py --rocm
